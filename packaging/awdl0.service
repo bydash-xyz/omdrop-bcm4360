@@ -1,0 +1,33 @@
+# awdl0 at boot -- the system half of the pair.
+#
+# Creates and configures awdl0 from the Wi-Fi interface once that interface
+# exists, then exits. It does NOT run the AWDL daemon or advertise: that is
+# `omdrop-discoverable start <seconds>`, driven by the panel button, so nothing
+# is transmitted until a user has asked to be visible.
+#
+# Requires the wl driver (broadcom-wl-dkms). awdl-up exits 4 without touching
+# anything when no wl Wi-Fi interface exists.
+
+[Unit]
+Description=Create and configure awdl0 (SoftMAC AWDL on BCM4360)
+Documentation=https://github.com/bxshi/omdrop-bcm4360
+# The Wi-Fi interface must exist and hold its permanent MAC before awdl0 can be
+# derived from it; NetworkManager is what would otherwise randomise it.
+# awdl-up finds the interface by driver, so no device unit is named here: the
+# name is not the same on every machine.
+After=NetworkManager.service
+ConditionPathExists=/sys/module/wl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omdrop/awdl-up
+# awdl-up waits for the Wi-Fi interface itself; this bounds the whole attempt.
+TimeoutStartSec=180
+# Exit 4 (no Wi-Fi interface / create failed) and 5 (randomised MAC) are
+# configuration facts, not crashes: fail the unit so `systemctl status` shows
+# why, but never loop. A boot without AWDL must still be a working laptop.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

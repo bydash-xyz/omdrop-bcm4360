@@ -1,0 +1,14 @@
+wlc_bmac_read_tsf
+wlc_mctrl
+wlc_mhf
+wlc_mhf_get
+wlc_read_amt
+wlc_read_amtinfo_by_idx
+wlc_read_shm
+wlc_scb_ampdu_enable
+wlc_scblookup
+wlc_scb_setstatebit
+wlc_send80211_specified
+wlc_write_amt
+wlc_write_amtinfo_by_idx
+wlc_write_shm

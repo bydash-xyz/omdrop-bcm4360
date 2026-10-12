@@ -1,0 +1,510 @@
+#!/usr/bin/env bash
+# Omdrop radio backend for the Broadcom BCM4360 (SoftMAC AWDL over a patched
+# broadcom-wl). Follows the helper contract in omdrop-plugin's
+# docs/radio-backend.md.
+#
+#   omdrop-discoverable start <seconds>    become discoverable for N seconds (0: until stopped)
+#   omdrop-discoverable stop               stop advertising, tear down
+#   omdrop-discoverable status [--json]    {"visible":bool,"remaining":int|null,"reason":str,...}
+#   omdrop-discoverable peers              one line per AWDL peer heard: <mac> rssi=<n>
+#   omdrop-discoverable probe --json       backend, version, hardware and what is missing (unprivileged)
+#   omdrop-discoverable diag               interface counters
+set -uo pipefail
+
+SELF="$(readlink -f "$0")"
+LIB="$(cd "$(dirname "$SELF")" && pwd)"
+CONF=${OMDROP_CONF:-/etc/omdrop}
+export OMDROP_CONF="$CONF"
+IF=awdl0
+RUN=/run/awdl-discoverable
+LOG=$RUN/log
+ADV_COUNT=12
+ADV_INTERVAL=5
+ADV_FLAGS=${AWDL_ADV_FLAGS:-137}
+BACKEND_VERSION=0.1.0
+# The omdrop-awdl release whose helper contract this follows.
+CONTRACT=0.9.1
+
+log(){
+  local line
+  line="$(date -u +%H:%M:%SZ) $*"
+  printf '%s\n' "$line" >&2
+  [[ -d $RUN && -w $RUN ]] && printf '%s\n' "$line" >> "$LOG" 2>/dev/null
+  return 0
+}
+die(){ local rc=$1; shift; log "$*"; exit "$rc"; }
+now(){ date +%s; }
+
+need_root(){ [[ $EUID -eq 0 ]] || die 2 "needs root: pkexec $0 $*"; }
+is_uint(){ [[ $1 =~ ^(0|[1-9][0-9]{0,11})$ ]]; }
+is_duration(){ [[ $1 =~ ^(0|[1-9][0-9]{0,8})$ ]]; }
+
+awdl0_ready(){
+  ip link show "$IF" >/dev/null 2>&1 || return 1
+  ip -6 addr show dev "$IF" scope link 2>/dev/null | grep -q inet6 || return 1
+  return 0
+}
+
+driver_loaded(){ [[ -d /sys/module/wl ]]; }
+# The patched wl exposes this; the stock driver doesn't.
+wl_patched(){ [[ -e /proc/brcm_awdl0 ]]; }
+
+# The Wi-Fi interface wl drives, found by driver rather than by name.
+wl_iface(){
+  local dev drv
+  for dev in /sys/class/net/*; do
+    [[ ${dev##*/} == "$IF" || ${dev##*/} == radiotap0 ]] && continue
+    drv=$(readlink "$dev/device/driver" 2>/dev/null) || continue
+    [[ ${drv##*/} == wl ]] && { printf '%s\n' "${dev##*/}"; return 0; }
+  done
+  return 1
+}
+
+# BCM4360: PCI 14e4:43a0.
+bcm4360_present(){
+  local d
+  for d in /sys/bus/pci/devices/*; do
+    [[ $(cat "$d/vendor" 2>/dev/null) == 0x14e4 && $(cat "$d/device" 2>/dev/null) == 0x43a0 ]] && return 0
+  done
+  return 1
+}
+
+rx_packets(){ cat "/sys/class/net/$IF/statistics/rx_packets" 2>/dev/null || echo 0; }
+rx_mark(){ printf '%s' "$1" > "$RUN/rx_proven"; }
+
+rx_watch(){
+  [[ $(cat "$RUN/rx_proven" 2>/dev/null || echo 0) == 1 ]] && return 0
+  local base; base=$(cat "$RUN/rx_base" 2>/dev/null || echo "")
+  is_uint "$base" || { rx_packets > "$RUN/rx_base"; return 0; }
+  if (( $(rx_packets) > base )); then
+    rx_mark 1
+    log "receive confirmed: data frames arriving"
+  fi
+  return 0
+}
+
+nudge_peers(){
+  local ll
+  for ll in $(ip -6 neigh show dev "$IF" 2>/dev/null | awk '/PERMANENT/{print $1}'); do
+    ping -6 -c 1 -W 1 -I "$IF" "$ll" >/dev/null 2>&1 &
+  done
+}
+
+SPAWNED=()
+spawn(){
+  local tag=$1; shift
+  "$@" >>"$RUN/$tag.log" 2>&1 &
+  SPAWNED+=("$!")
+  echo "$! $tag" >> "$RUN/pids"
+  log "started $tag (pid $!)"
+}
+
+kill_children(){
+  local pidfile=$RUN/pids snapshot=$RUN/pids.dying.$$
+  [[ -f $pidfile ]] || return 0
+  mv "$pidfile" "$snapshot" 2>/dev/null || return 0
+  local pid tag
+  while read -r pid tag; do
+    [[ -n ${pid:-} ]] || continue
+    kill -TERM "$pid" 2>/dev/null && log "stopped $tag (pid $pid)"
+  done < "$snapshot"
+  sleep 0.5
+  while read -r pid tag; do
+    [[ -n ${pid:-} ]] || continue
+    kill -KILL "$pid" 2>/dev/null
+  done < "$snapshot"
+  rm -f "$snapshot"
+}
+
+ble_up(){
+  rfkill unblock bluetooth 2>/dev/null || true
+  systemctl start bluetooth.service 2>/dev/null || true
+  local i
+  for i in $(seq 1 30); do
+    busctl list 2>/dev/null | grep -q '^org\.bluez[[:space:]]' && break
+    sleep 0.1
+  done
+  if command -v btmgmt >/dev/null 2>&1; then
+    timeout 2 btmgmt power on >/dev/null 2>&1 || true
+    timeout 2 btmgmt le on >/dev/null 2>&1 || true
+  fi
+  sleep 0.3
+}
+
+ble_down_if_idle(){
+  if systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+    if command -v bluetoothctl >/dev/null 2>&1; then
+      if timeout 1 bluetoothctl devices Connected </dev/null 2>/dev/null | grep -q '^Device '; then
+        return 0
+      fi
+    fi
+    systemctl stop bluetooth.service 2>/dev/null || true
+  fi
+  rfkill block bluetooth 2>/dev/null || true
+}
+
+# ---- Session-scoped radio settings -----------------------------------------
+# wl is single-channel: AWDL only works while the infra link sits on the
+# AWDL 5 GHz channel (149 = 5745 MHz). `on` pins the NetworkManager connection
+# to an AP of the same SSID on that channel (in-memory only, --temporary) and
+# `off` releases it. Knobs: $CONF/awdl-freq (MHz, default 5745),
+# $CONF/pin-wifi = 0 to disable pinning.
+INFRA_IF=$(cat "$CONF/infra-iface" 2>/dev/null || wl_iface || echo wlan0)
+AWDL_FREQ=$(cat "$CONF/awdl-freq" 2>/dev/null || echo 5745)
+# Present while a session holds power save off, so a power-tuning script can
+# leave it alone instead of turning it back on mid-session.
+PS_FLAG=/run/omdrop-wifi-powersave-off
+
+infra_freq(){ iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p'; }
+infra_bssid(){ iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^Connected to \([0-9a-f:]*\).*/\1/p'; }
+
+wifi_pin(){
+  [[ $(cat "$CONF/pin-wifi" 2>/dev/null || echo 1) == 0 ]] && return 0
+  command -v nmcli >/dev/null 2>&1 || return 0
+  local conn ssid cur target
+  conn=$(nmcli -g GENERAL.CONNECTION device show "$INFRA_IF" 2>/dev/null)
+  [[ -n $conn ]] || { log "wifi pin: $INFRA_IF has no active connection"; return 0; }
+  ssid=$(nmcli -g 802-11-wireless.ssid connection show "$conn" 2>/dev/null)
+  cur=$(infra_bssid)
+  if [[ $(infra_freq) == "$AWDL_FREQ" && -n $cur ]]; then
+    target=$cur
+  else
+    # Best-signal AP of the same SSID on the AWDL channel. -t escapes the
+    # colons inside a BSSID as \: -- swap them out before splitting.
+    target=$(nmcli -t -f SSID,BSSID,FREQ,SIGNAL device wifi list ifname "$INFRA_IF" --rescan yes 2>/dev/null \
+      | sed 's/\\:/-/g' \
+      | awk -F: -v s="$ssid" -v f="$AWDL_FREQ MHz" '$1==s && $3==f {print $4, $2}' \
+      | sort -rn | head -1 | awk '{print $2}' | tr - :)
+  fi
+  if [[ -z $target ]]; then
+    log "wifi pin: no '$ssid' AP on $AWDL_FREQ MHz in range; AWDL needs one (staying on $(infra_freq) MHz)"
+    return 0
+  fi
+  nmcli connection modify --temporary "$conn" 802-11-wireless.bssid "$target" 2>/dev/null || return 0
+  printf '%s\n' "$conn" > "$RUN/wifi-pin"
+  if [[ $cur != "$target" ]]; then
+    log "wifi pin: moving $conn from ${cur:-none} ($(infra_freq) MHz) to $target ($AWDL_FREQ MHz)"
+    nmcli connection up "$conn" >/dev/null 2>&1 || log "wifi pin: reconnect to $target failed"
+  else
+    log "wifi pin: $conn held on $target ($AWDL_FREQ MHz)"
+  fi
+}
+
+wifi_release(){
+  local conn
+  conn=$(cat "$RUN/wifi-pin" 2>/dev/null) || return 0
+  rm -f "$RUN/wifi-pin"
+  [[ -n $conn ]] || return 0
+  # Clearing the in-memory BSSID lets wpa_supplicant roam again; the current
+  # association is left alone, so turning AirDrop off never drops Wi-Fi.
+  nmcli connection modify --temporary "$conn" 802-11-wireless.bssid "" 2>/dev/null \
+    && log "wifi pin: released $conn"
+}
+
+powersave_hold(){
+  local cur
+  cur=$(iw dev "$INFRA_IF" get power_save 2>/dev/null | awk '{print $NF}')
+  [[ -f $RUN/powersave.saved ]] || printf '%s\n' "${cur:-on}" > "$RUN/powersave.saved"
+  : > "$PS_FLAG"
+  iw dev "$INFRA_IF" set power_save off 2>/dev/null && log "wifi power save off for the session (was ${cur:-?})"
+}
+
+powersave_release(){
+  local saved
+  rm -f "$PS_FLAG"
+  saved=$(cat "$RUN/powersave.saved" 2>/dev/null) || return 0
+  rm -f "$RUN/powersave.saved"
+  [[ $saved == on ]] && iw dev "$INFRA_IF" set power_save on 2>/dev/null && log "wifi power save restored (on)"
+}
+
+# Everything the session changed outside its own processes, undone in reverse.
+session_release(){
+  powersave_release
+  wifi_release
+  ble_down_if_idle
+}
+
+mdns_want(){ cat /proc/sys/kernel/hostname 2>/dev/null; }
+mdns_current(){
+  command -v busctl >/dev/null 2>&1 || return 0
+  busctl --no-pager call org.freedesktop.Avahi / org.freedesktop.Avahi.Server \
+    GetHostName 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p'
+}
+mdns_reclaim(){
+  local want cur
+  want=$(mdns_want); cur=$(mdns_current)
+  [[ -n ${want:-} && -n ${cur:-} && $cur != "$want" ]] || return 0
+  [[ $want =~ ^[A-Za-z0-9-]+$ ]] || return 0
+  [[ $cur =~ ^${want}-[0-9]+$ ]] || return 0
+  command -v avahi-set-host-name >/dev/null 2>&1 || return 0
+  avahi-set-host-name "$want" >/dev/null 2>&1 \
+    && log "reclaimed the mDNS name $want.local (avahi had renamed it $cur.local)"
+}
+
+supervise(){
+  local secs=$2 seq=0
+  is_duration "$secs" || die 2 "__supervise: seconds must be a number"
+  echo $$ > "$RUN/supervisor"
+  trap 'teardown stopped; exit 0' TERM INT
+
+  wifi_pin
+  powersave_hold
+  ble_up
+  spawn awdld python3 "$LIB/bcm4360-awdl-daemon.py" --iface "$IF" --mon-iface radiotap0 --run-dir "$RUN" --port 8771 --flags "$ADV_FLAGS"
+  sleep 0.4
+  spawn mdns python3 "$LIB/awdl-mdns-respond.py" --iface "$IF" --port 8771 --flags "$ADV_FLAGS"
+  spawn ble python3 "$LIB/ble-airdrop-adv.py" --arm A --seconds "$(( secs > 0 ? secs : 86400 ))"
+
+  local deadline
+  while deadline=$(cat "$RUN/until" 2>/dev/null) && is_uint "$deadline" \
+        && { [[ $deadline == 0 ]] || [[ $(now) -lt $deadline ]]; }; do
+    seq=$(( seq + 1 ))
+    if ! awdl0_ready; then
+      "$LIB/awdl-up" >/dev/null 2>&1 || true
+    fi
+    rx_watch
+    nudge_peers
+    if (( seq % 10 == 1 )); then mdns_reclaim; fi
+    python3 "$LIB/awdl-airdrop-adv.py" --iface "$IF" --count "$ADV_COUNT" \
+      --interval 0.03 --flags "$ADV_FLAGS" --seq $(( seq * 100 )) >/dev/null 2>&1 || true
+    # In the background + wait, so a TERM runs the trap now instead of after
+    # the sleep (a deferred trap used to tear down the *next* session).
+    sleep "$ADV_INTERVAL" & wait $!
+  done
+  log "window expired"
+  teardown expired
+}
+
+# Only the supervisor recorded in $RUN/supervisor owns the shared state. A
+# superseded one (its stop raced a new start) kills just its own children.
+teardown(){
+  local reason=$1 pid
+  if [[ $(supervisor_pid) == "$$" ]]; then
+    kill_children
+    session_release
+    printf '%s' "$reason" > "$RUN/reason"
+    rm -f "$RUN/until" "$RUN/supervisor"
+  else
+    for pid in "${SPAWNED[@]}"; do kill -TERM "$pid" 2>/dev/null; done
+    log "superseded supervisor $$ exiting without touching the new session"
+  fi
+}
+
+supervise_entry(){
+  need_root __supervise
+  local want got
+  want=${OMDROP_SUPERVISOR_TOKEN:-}
+  unset OMDROP_SUPERVISOR_TOKEN
+  got=$(cat "$RUN/supervisor.token" 2>/dev/null) || got=
+  [[ -n $want && $want =~ ^[0-9a-f]{32}$ && $want == "$got" ]] \
+    || die 2 "__supervise is internal; use: $0 start <seconds>"
+  rm -f "$RUN/supervisor.token"
+  is_uint "$1" || die 2 "__supervise: deadline must be a number"
+  supervise "$1" "$2"
+}
+
+supervisor_pid(){ cat "$RUN/supervisor" 2>/dev/null; }
+
+supervisor_pids(){
+  local proc i
+  local -a argv=()
+  for proc in /proc/[0-9]*; do
+    argv=()
+    mapfile -d '' -t argv < "$proc/cmdline" 2>/dev/null || continue
+    for (( i = 0; i + 1 < ${#argv[@]}; i++ )); do
+      if [[ ${argv[i]} == "$SELF" && ${argv[i + 1]} == __supervise ]]; then
+        printf '%s\n' "${proc##*/}"
+        break
+      fi
+    done
+  done
+}
+
+wait_supervisors_gone(){
+  local i
+  for i in $(seq 1 50); do
+    [[ -z $(supervisor_pids) ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+supervisor_alive(){
+  local recorded owned
+  recorded=$(supervisor_pid)
+  [[ -n ${recorded:-} && -d /proc/$recorded ]] || return 1
+  while read -r owned; do
+    [[ $owned == "$recorded" ]] && return 0
+  done < <(supervisor_pids)
+  return 1
+}
+
+cmd_start(){
+  local secs=${1:-}
+  is_duration "$secs" || die 2 "usage: $0 start <seconds> (0 = until stopped, at most 999999999)"
+  need_root start "$secs"
+  mkdir -p "$RUN"
+  exec 9>"$RUN/start.lock"
+  if ! flock -n 9; then
+    log "another start is already in its gate; not racing it"
+    exit 5
+  fi
+
+  if supervisor_alive; then
+    if (( secs > 0 )); then
+      date -d "+$secs seconds" +%s > "$RUN/until"
+      log "already discoverable; window extended to $(date -u -d "@$(cat "$RUN/until")" +%H:%M:%SZ)"
+    else
+      printf 0 > "$RUN/until"
+      log "already discoverable; window now runs until turned off"
+    fi
+    printf ok > "$RUN/reason"
+    exit 5
+  fi
+
+  wait_supervisors_gone || die 3 "a previous AirDrop session is still shutting down"
+  kill_children
+
+  if ! awdl0_ready && driver_loaded; then
+    "$LIB/awdl-up" >/dev/null 2>&1 || true
+  fi
+  if ! awdl0_ready; then
+    printf no_awdl0 > "$RUN/reason"
+    die 4 "AirDrop's radio interface (awdl0) could not be started."
+  fi
+
+  rx_mark 0
+  rx_packets > "$RUN/rx_base"
+
+  local until=0
+  (( secs > 0 )) && until=$(( $(now) + secs ))
+  echo "$until" > "$RUN/until"
+  printf ok > "$RUN/reason"
+
+  local token
+  token=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  [[ $token =~ ^[0-9a-f]{32}$ ]] || die 3 "could not read /dev/urandom for the supervisor token"
+  (umask 077 && printf '%s' "$token" > "$RUN/supervisor.token") \
+    || die 3 "could not write the supervisor token"
+  OMDROP_SUPERVISOR_TOKEN=$token setsid "$SELF" __supervise "$until" "$secs" >>"$LOG" 2>&1 9>&- &
+
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do supervisor_alive && break; sleep 0.3; done
+  supervisor_alive || { rm -f "$RUN/supervisor.token"; printf stopped > "$RUN/reason"; die 3 "supervisor did not start"; }
+  if (( secs > 0 )); then
+    log "discoverable until $(date -u -d "@$until" +%H:%M:%SZ) (${secs}s)"
+  else
+    log "discoverable until turned off"
+  fi
+  exit 0
+}
+
+cmd_stop(){
+  need_root stop
+  mkdir -p "$RUN"
+  local p
+  while read -r p; do
+    [[ -n ${p:-} ]] && kill -TERM "$p" 2>/dev/null
+  done < <(supervisor_pids)
+  # Return only once the supervisors are gone: their teardown must not land
+  # on a session started right after this stop.
+  if ! wait_supervisors_gone; then
+    while read -r p; do [[ -n ${p:-} ]] && kill -KILL "$p" 2>/dev/null; done < <(supervisor_pids)
+  fi
+  kill_children
+  session_release
+  rm -f "$RUN/until" "$RUN/supervisor"
+  printf stopped > "$RUN/reason"
+  mdns_reclaim
+  log "stopped"
+  exit 0
+}
+
+cmd_status(){
+  local until remaining visible reason rxp
+  until=$(cat "$RUN/until" 2>/dev/null || echo "")
+  reason=$(cat "$RUN/reason" 2>/dev/null || echo stopped)
+  rxp=$(cat "$RUN/rx_proven" 2>/dev/null || echo 0)
+  if ! ip link show "$IF" >/dev/null 2>&1; then
+    visible=false; remaining=null; reason=no_awdl0
+  elif ! ip -6 addr show dev "$IF" scope link 2>/dev/null | grep -q inet6; then
+    visible=false; remaining=null; reason=no_awdl0
+  elif supervisor_alive && is_uint "$until" && [[ $until == 0 || $(now) -lt $until ]]; then
+    visible=true
+    remaining=$([[ $until == 0 ]] && echo null || echo $(( until - $(now) )))
+    if [[ $rxp == 1 ]]; then reason=ok; else reason=unproven; fi
+  else
+    visible=false; remaining=null
+    [[ $reason == ok || $reason == unproven ]] && reason=expired
+  fi
+  local peerop=ok
+  if [[ ${1:-} == --json ]]; then
+    printf '{"visible":%s,"remaining":%s,"reason":"%s","rx_proven":%s,"peer_op":"%s"}\n' \
+      "$visible" "$remaining" "$reason" "$([[ $rxp == 1 ]] && echo true || echo false)" "$peerop"
+  else
+    printf 'visible=%s remaining=%s reason=%s rx_proven=%s peer_op=%s\n' \
+      "$visible" "$remaining" "$reason" "$([[ $rxp == 1 ]] && echo true || echo false)" "$peerop"
+  fi
+  exit 0
+}
+
+cmd_peers(){
+  need_root peers
+  ip link show "$IF" >/dev/null 2>&1 || exit 4
+  # The daemon keeps every peer it has heard in peers.json; list those heard
+  # in the last two minutes.
+  python3 -I - "$RUN/peers.json" <<'PY'
+import json, sys, time
+try:
+    peers = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(0)
+for mac, p in sorted(peers.items()):
+    if time.time() - p.get("last_seen", 0) > 120:
+        continue
+    rssi = p.get("rssi")
+    print(f"{mac} rssi={rssi if isinstance(rssi, int) else '?'}")
+PY
+  exit 0
+}
+
+# Unprivileged and quick: the plugin gives it 5 s. See radio-backend.md.
+cmd_probe(){
+  [[ ${1:-} == --json ]] || die 2 "usage: $0 probe --json"
+  local hardware=true missing=() freq
+  if ! bcm4360_present; then
+    hardware=false
+    missing+=('{"id":"hardware","say":"This computer has no Broadcom BCM4360 Wi-Fi card."}')
+  elif ! driver_loaded; then
+    missing+=('{"id":"wl","say":"The Broadcom wl driver (broadcom-wl-dkms) isn'"'"'t loaded."}')
+  elif ! wl_patched; then
+    missing+=('{"id":"wl-patch","say":"The wl driver lacks the AirDrop patch: run sudo /usr/lib/omdrop/wl/apply.sh, then reload wl."}')
+  else
+    freq=$(iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p')
+    if [[ -z $freq ]]; then
+      missing+=('{"id":"radio","say":"Wi-Fi isn'"'"'t connected. This card runs AirDrop on its Wi-Fi channel, so it needs a network with an access point on channel 149."}')
+    fi
+  fi
+  local items; items=$(IFS=,; echo "${missing[*]}")
+  printf '{"backend":"bcm4360","version":"%s","contract":"%s","hardware":%s,"missing":[%s]}\n' \
+    "$BACKEND_VERSION" "$CONTRACT" "$hardware" "$items"
+  exit 0
+}
+
+cmd_diag(){
+  need_root diag
+  ip -s link show "$IF" 2>/dev/null || true
+  ip -s link show radiotap0 2>/dev/null || true
+  exit 0
+}
+
+case "${1:-}" in
+  start)  shift; cmd_start "$@" ;;
+  stop)   cmd_stop ;;
+  status) shift; cmd_status "$@" ;;
+  peers)  cmd_peers ;;
+  probe)  shift; cmd_probe "$@" ;;
+  diag)   shift; cmd_diag "$@" ;;
+  __supervise) shift; supervise_entry "$@" ;;
+  *) printf 'usage: %s start <seconds> | stop | status [--json] | peers | probe --json | diag\n' "$0" >&2; exit 2 ;;
+esac

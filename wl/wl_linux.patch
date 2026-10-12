@@ -1,0 +1,332 @@
+--- a/src/wl/sys/wl_linux.c
++++ b/src/wl/sys/wl_linux.c
+@@ -96,6 +96,7 @@
+ #endif 
+ 
+ #include <wlc_wowl.h>
++#include "awdl_blob_syms.h"
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+ #define PDE_DATA pde_data
+@@ -448,6 +449,15 @@
+ 
+ #if defined(WL_USE_NETDEV_OPS)
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++static int
++wl_siocdevprivate(struct net_device *dev, struct ifreq *ifr, void __user *data, int cmd)
++{
++	(void)data;
++	return wl_ioctl(dev, ifr, cmd);
++}
++#endif
++
+ static const struct net_device_ops wl_netdev_ops =
+ {
+ 	.ndo_open = wl_open,
+@@ -460,14 +470,20 @@
+ #else
+ 	.ndo_set_multicast_list = wl_set_multicast_list,
+ #endif
+-	.ndo_do_ioctl = wl_ioctl
++	.ndo_do_ioctl = wl_ioctl,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++	.ndo_siocdevprivate = wl_siocdevprivate,
++#endif
+ };
+ 
+ static const struct net_device_ops wl_netdev_monitor_ops =
+ {
+ 	.ndo_start_xmit = wl_monitor_start,
+ 	.ndo_get_stats = wl_get_stats,
+-	.ndo_do_ioctl = wl_ioctl
++	.ndo_do_ioctl = wl_ioctl,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++	.ndo_siocdevprivate = wl_siocdevprivate,
++#endif
+ };
+ #endif 
+ 
+@@ -1028,6 +1044,8 @@
+ 		char tmp1[128];
+ 		sprintf(tmp1, "%s%d", HYBRID_PROC, wl->pub->unit);
+ 		remove_proc_entry(tmp1, 0);
++		sprintf(tmp1, "brcm_awdl%d", wl->pub->unit);
++		remove_proc_entry(tmp1, 0);
+ 		}
+ 		wlc_detach(wl->wlc);
+ 		wl->wlc = NULL;
+@@ -1170,6 +1188,86 @@
+ 	WL_TRACE(("wl%d: wl_start: len %d data_len %d summed %d csum: 0x%x\n",
+ 		wl->pub->unit, skb->len, skb->data_len, skb->ip_summed, (uint32)skb->csum));
+ 
++	if (wl->monitor_dev && skb->dev == wl->monitor_dev) {
++		uint rtap_len = 0;
++		uint frame_len;
++		uchar *frame_ptr;
++		void *mpkt;
++		uint32 tx_rspec = 0;
++
++		if (!wl->pub || !wl->pub->up || skb_linearize(skb) != 0 ||
++		    skb->len < sizeof(struct ieee80211_radiotap_header) + 24) {
++			dev_kfree_skb_any(skb);
++			return (0);
++		}
++		if (wl->monitor_type == 1) {
++			rtap_len = sizeof(p80211msg_t);
++		} else {
++			struct ieee80211_radiotap_header *rtap =
++				(struct ieee80211_radiotap_header *)skb->data;
++			rtap_len = le16_to_cpu(rtap->it_len);
++		}
++		if (rtap_len >= skb->len || (skb->len - rtap_len) < 24 ||
++		    (skb->len - rtap_len) > 2304) {
++			dev_kfree_skb_any(skb);
++			return (0);
++		}
++		frame_len = skb->len - rtap_len;
++		frame_ptr = skb->data + rtap_len;
++
++		/* Optional TX rate from the radiotap Rate field (500 kbps units):
++		 * passed to wlc_send80211_specified as a legacy ratespec. Only
++		 * OFDM rates (6-54 Mbps) are accepted; anything else keeps 0,
++		 * which lets the driver pick its lowest basic rate as before.
++		 */
++		if (wl->monitor_type != 1) {
++			struct ieee80211_radiotap_header *rh =
++				(struct ieee80211_radiotap_header *)skb->data;
++			uint32 present = le32_to_cpu(rh->it_present);
++			uint off = 8;
++			uint32 p2 = present;
++
++			while ((p2 & (1U << 31)) && off + 4 <= rtap_len) {
++				p2 = le32_to_cpu(*(uint32 *)(skb->data + off));
++				off += 4;
++			}
++			if (present & (1U << 0))	/* TSFT: u64, 8-aligned */
++				off = ((off + 7) & ~7U) + 8;
++			if (present & (1U << 1))	/* Flags: u8 */
++				off += 1;
++			if ((present & (1U << 2)) && off < rtap_len) {
++				uint8 r = skb->data[off];
++				if (r == 12 || r == 18 || r == 24 || r == 36 ||
++				    r == 48 || r == 72 || r == 96 || r == 108)
++					tx_rspec = r;
++			}
++		}
++
++		WL_LOCK(wl);
++		mpkt = PKTGET(wl->osh, 0xc0 + frame_len, TRUE);
++		if (mpkt != NULL) {
++			bzero(PKTTAG(mpkt), 32);
++			PKTPULL(wl->osh, mpkt, 0xc0);
++			PKTSETLEN(wl->osh, mpkt, frame_len);
++			bcopy(frame_ptr, PKTDATA(wl->osh, mpkt), frame_len);
++			PKTSETPRIO(mpkt, 7);
++			*((uint32 *)PKTTAG(mpkt)) |= 0x10;
++			if (wlc_send80211_specified(wl->wlc, mpkt, tx_rspec, NULL)) {
++				if (wlif) {
++					wlif->stats.tx_packets++;
++					wlif->stats.tx_bytes += frame_len;
++				}
++			} else if (wlif) {
++				wlif->stats.tx_dropped++;
++			}
++		} else if (wlif) {
++			wlif->stats.tx_dropped++;
++		}
++		WL_UNLOCK(wl);
++		dev_kfree_skb_any(skb);
++		return (0);
++	}
++
+ 	WL_LOCK(wl);
+ 
+ 	pkt = PKTFRMNATIVE(wl->osh, skb);
+@@ -1764,6 +1862,9 @@
+ 
+ 	WL_TRACE(("wl%d: wl_get_stats\n", wl->pub->unit));
+ 
++	if (wlif->if_type == WL_IFTYPE_MON)
++		return (stats);
++
+ 	ASSERT(wlif->stats_id < 2);
+ 	stats_watchdog = &wlif->stats_watchdog[wlif->stats_id];
+ 	memcpy(stats, stats_watchdog, sizeof(struct net_device_stats));
+@@ -3005,17 +3106,23 @@
+ 	skb->pkt_type = PACKET_OTHERHOST;
+ 	skb->protocol = htons(ETH_P_80211_RAW);
+ 
++	if (WL_DEV_IF(wl->monitor_dev)) {
++		WL_DEV_IF(wl->monitor_dev)->stats.rx_packets++;
++		WL_DEV_IF(wl->monitor_dev)->stats.rx_bytes += skb->len;
++	}
+ 	netif_rx(skb);
+ }
+ 
+ static int
+ wl_monitor_start(struct sk_buff *skb, struct net_device *dev)
+ {
+-	wl_info_t *wl;
+-
+-	wl = WL_DEV_IF(dev)->wl;
+-	PKTFREE(wl->osh, skb, FALSE);
+-	return 0;
++	if (!skb || !dev) {
++		if (skb)
++			dev_kfree_skb_any(skb);
++		return 0;
++	}
++	skb->dev = dev;
++	return wl_start(skb, dev);
+ }
+ 
+ static void
+@@ -3432,6 +3539,135 @@
+ };
+ #endif
+ #endif
++extern void wlc_read_amt(void *wlc, int idx, uint8 *ea, uint16 *attr);
++extern void wlc_write_amt(void *wlc, int idx, const uint8 *ea, uint16 attr);
++extern uint16 wlc_read_amtinfo_by_idx(void *wlc, int idx);
++extern void wlc_write_amtinfo_by_idx(void *wlc, int idx, uint16 val);
++extern int wlc_mhf(void *wlc, uint8 idx, uint16 mask, uint16 val, int bands);
++extern uint16 wlc_mhf_get(void *wlc, uint8 idx, int bands);
++extern void wlc_mctrl(void *wlc, uint32 mask, uint32 val);
++extern uint16 wlc_read_shm(void *wlc, uint offset);
++extern void wlc_write_shm(void *wlc, uint offset, uint16 val);
++extern void wlc_bmac_read_tsf(void *wlc_hw, uint32 *tsf_l, uint32 *tsf_h);
++extern void *wlc_scblookup(void *wlc, void *bsscfg, const uint8 *ea);
++extern void wlc_scb_setstatebit(void *scb, uint8 state);
++extern void wlc_scb_ampdu_enable(void *wlc, void *scb);
++
++static ssize_t
++wl_awdl_proc_read(struct file *filp, char __user *buffer, size_t length, loff_t *offp)
++{
++	wl_info_t *wl = PDE_DATA(file_inode(filp));
++	char *kbuf;
++	int pos = 0, i;
++	uint32 tsf_l = 0, tsf_h = 0, mctrl_val = 0;
++	uint16 chanspec = 0, mhf[5], shm_ba = 0;
++	void *wlc, *wlc_hw;
++	ssize_t ret;
++
++	if (*offp > 0 || !wl || !wl->wlc || !wl->pub || !wl->pub->up)
++		return 0;
++
++	kbuf = kzalloc(4096, GFP_KERNEL);
++	if (!kbuf)
++		return -ENOMEM;
++
++	WL_LOCK(wl);
++	wlc = wl->wlc;
++	wlc_hw = *(void **)((char *)wlc + 0x20);
++	if (wlc_hw) {
++		wlc_bmac_read_tsf(wlc_hw, &tsf_l, &tsf_h);
++		mctrl_val = *(uint32 *)((char *)wlc_hw + 0x168);
++	}
++	chanspec = *(uint16 *)((char *)wlc + 0x516);
++	for (i = 0; i < 5; i++)
++		mhf[i] = wlc_mhf_get(wlc, (uint8)i, 2);
++	shm_ba = wlc_read_shm(wlc, 0xba);
++
++	pos += scnprintf(kbuf + pos, 4096 - pos,
++		"tsf: 0x%08x%08x (%llu)\nmctrl: 0x%08x\nchanspec: 0x%04x\nmhf: 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x\nshm_ba: 0x%04x\n",
++		tsf_h, tsf_l, (((unsigned long long)tsf_h << 32) | tsf_l),
++		mctrl_val, chanspec, mhf[0], mhf[1], mhf[2], mhf[3], mhf[4], shm_ba);
++
++	for (i = 0; i < 64 && pos < 3950; i++) {
++		uint8 ea[6] = {0};
++		uint16 attr = 0, ainfo = 0;
++		wlc_read_amt(wlc, i, ea, &attr);
++		ainfo = wlc_read_amtinfo_by_idx(wlc, i);
++		if (attr != 0 || ainfo != 0 || (ea[0]|ea[1]|ea[2]|ea[3]|ea[4]|ea[5]) != 0) {
++			pos += scnprintf(kbuf + pos, 4096 - pos,
++				"amt[%02d]: %02x:%02x:%02x:%02x:%02x:%02x attr=0x%04x info=0x%04x\n",
++				i, ea[0], ea[1], ea[2], ea[3], ea[4], ea[5], attr, ainfo);
++		}
++	}
++	WL_UNLOCK(wl);
++
++	if (length < pos)
++		pos = length;
++	if (copy_to_user(buffer, kbuf, pos)) {
++		kfree(kbuf);
++		return -EFAULT;
++	}
++	*offp += pos;
++	ret = pos;
++	kfree(kbuf);
++	return ret;
++}
++
++static ssize_t
++wl_awdl_proc_write(struct file *filp, const char __user *buff, size_t length, loff_t *offp)
++{
++	wl_info_t *wl = PDE_DATA(file_inode(filp));
++	char cmd[128];
++	size_t n;
++	void *wlc;
++	uint idx, v1, v2;
++	uint b[6];
++
++	if (!wl || !wl->wlc || !wl->pub || !wl->pub->up || length == 0)
++		return -EINVAL;
++	n = (length < sizeof(cmd) - 1) ? length : (sizeof(cmd) - 1);
++	if (copy_from_user(cmd, buff, n))
++		return -EFAULT;
++	cmd[n] = '\0';
++
++	WL_LOCK(wl);
++	wlc = wl->wlc;
++	if (sscanf(cmd, "amt %u %x:%x:%x:%x:%x:%x %x",
++	           &idx, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &v1) == 8 && idx < 64) {
++		uint8 ea[6] = { (uint8)b[0], (uint8)b[1], (uint8)b[2], (uint8)b[3], (uint8)b[4], (uint8)b[5] };
++		uint8 zero[6] = {0};
++		wlc_write_amt(wlc, (int)idx, zero, 0);
++		if (v1 != 0)
++			wlc_write_amt(wlc, (int)idx, ea, (uint16)v1);
++	} else if (sscanf(cmd, "amtinfo %u %x", &idx, &v1) == 2 && idx < 64) {
++		wlc_write_amtinfo_by_idx(wlc, (int)idx, (uint16)v1);
++	} else if (sscanf(cmd, "mhf %u %x %x", &idx, &v1, &v2) == 3 && idx < 5) {
++		wlc_mhf(wlc, (uint8)idx, (uint16)v1, (uint16)v2, 3);
++	} else if (sscanf(cmd, "mctrl %x %x", &v1, &v2) == 2) {
++		wlc_mctrl(wlc, v1, v2);
++	} else if (sscanf(cmd, "shm %x %x", &v1, &v2) == 2) {
++		wlc_write_shm(wlc, v1, (uint16)v2);
++	} else if (sscanf(cmd, "scb %x:%x:%x:%x:%x:%x",
++	                  &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
++		uint8 ea[6] = { (uint8)b[0], (uint8)b[1], (uint8)b[2], (uint8)b[3], (uint8)b[4], (uint8)b[5] };
++		void *bsscfg = *(void **)((char *)wlc + 0x2f8);
++		if (bsscfg) {
++			void *scb = wlc_scblookup(wlc, bsscfg, ea);
++			if (scb) {
++				*(uint32 *)((char *)scb + 0x08) |= 0x08050000;
++				wlc_scb_setstatebit(scb, 0x03);
++				wlc_scb_ampdu_enable(wlc, scb);
++			}
++		}
++	}
++	WL_UNLOCK(wl);
++	return length;
++}
++
++static struct proc_ops wl_awdl_fops = {
++	.proc_read  = wl_awdl_proc_read,
++	.proc_write = wl_awdl_proc_write,
++};
+ 
+ static int
+ wl_reg_proc_entry(wl_info_t *wl)
+@@ -3453,6 +3689,11 @@
+ 	wl->proc_entry->write_proc = wl_proc_write;
+ 	wl->proc_entry->data = wl;
+ #endif
++	{
++		char tmp_awdl[32];
++		sprintf(tmp_awdl, "brcm_awdl%d", wl->pub->unit);
++		proc_create_data(tmp_awdl, 0644, NULL, &wl_awdl_fops, wl);
++	}
+ 	return 0;
+ }
+ uint32 wl_pcie_bar1(struct wl_info *wl, uchar** addr)

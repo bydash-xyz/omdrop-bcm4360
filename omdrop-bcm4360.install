@@ -1,0 +1,27 @@
+post_install() {
+  systemctl daemon-reload
+  systemctl enable --now awdl0.service 2>/dev/null || true
+  cat <<'MSG'
+==> omdrop-bcm4360: the AirDrop patch has been applied to broadcom-wl and the
+    module rebuilt. Reload it to use it (drops Wi-Fi for ~15 s):
+      sudo modprobe -r wl && sudo modprobe wl && sudo systemctl restart wpa_supplicant
+    or reboot. Then `omdrop on`. AirDrop needs your Wi-Fi network to have an
+    access point on 5 GHz channel 149; see /usr/share/doc/omdrop-bcm4360/README.md.
+MSG
+}
+
+post_upgrade() {
+  systemctl daemon-reload
+}
+
+pre_remove() {
+  systemctl disable --now awdl0.service 2>/dev/null || true
+  /usr/lib/omdrop/omdrop-discoverable stop >/dev/null 2>&1 || true
+}
+
+post_remove() {
+  cat <<'MSG'
+==> omdrop-bcm4360 removed. broadcom-wl's wl_linux.c still carries the patch:
+    reinstall broadcom-wl-dkms to restore the stock driver.
+MSG
+}

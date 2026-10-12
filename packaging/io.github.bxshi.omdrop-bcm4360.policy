@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+
+<!--
+  Lets the active local user run the radio helper, at its root-owned path
+  only, without a password: becoming discoverable is an ordinary thing to do
+  from your own seat. Remote and inactive sessions must authenticate as an
+  administrator. (Same policy as omdrop-awdl's org.omarchy.omdrop.discover.)
+-->
+<policyconfig>
+  <vendor>omdrop-bcm4360</vendor>
+  <vendor_url>https://github.com/bxshi/omdrop-bcm4360</vendor_url>
+
+  <action id="io.github.bxshi.omdrop-bcm4360.discover">
+    <description>Make this computer visible to nearby Apple devices</description>
+    <message>Authentication is required to change AirDrop discoverability</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/omdrop/omdrop-discoverable</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Create and configure the awdl0 TAP interface for BCM4360 SoftMAC AWDL. The
+# daemon moves frames between awdl0 and the radio; this only makes the
+# interface, with the Wi-Fi card's MAC and the matching IPv6 link-local.
+# Exit 4: no wl Wi-Fi interface, or its MAC can't be read.
+set -euo pipefail
+
+IF=awdl0
+
+# The Wi-Fi interface wl drives, found by driver rather than by name.
+wl_iface() {
+  local dev drv
+  for dev in /sys/class/net/*; do
+    [[ ${dev##*/} == "$IF" || ${dev##*/} == radiotap0 ]] && continue
+    drv=$(readlink "$dev/device/driver" 2>/dev/null) || continue
+    [[ ${drv##*/} == wl ]] && { printf '%s\n' "${dev##*/}"; return 0; }
+  done
+  return 1
+}
+INFRA=${OMDROP_INFRA_IFACE:-$(wl_iface || true)}
+[[ -n $INFRA ]] || { echo "no Wi-Fi interface driven by wl" >&2; exit 4; }
+
+perm_mac() {
+  local m=""
+  if command -v ethtool >/dev/null 2>&1; then
+    m=$(ethtool -P "$INFRA" 2>/dev/null | awk '{print $3}' || true)
+  fi
+  if [[ -z "$m" || "$m" == "00:00:00:00:00:00" ]]; then
+    m=$(ip -d link show "$INFRA" 2>/dev/null | sed -n 's/.*permaddr \([0-9a-f:]*\).*/\1/p' | head -1)
+  fi
+  if [[ -z "$m" ]]; then
+    m=$(cat "/sys/class/net/$INFRA/address" 2>/dev/null || true)
+  fi
+  [[ -n "$m" ]] || { echo "can't read the MAC of $INFRA" >&2; exit 4; }
+  printf '%s\n' "$m"
+}
+
+eui64_ll() {
+  python3 - "$1" <<'PY'
+import sys
+b = [int(x, 16) for x in sys.argv[1].split(":")]
+b[0] ^= 0x02
+eui = b[:3] + [0xff, 0xfe] + b[3:]
+groups = [f"{(eui[i] << 8) | eui[i+1]:x}" for i in range(0, 8, 2)]
+print("fe80::" + ":".join(groups))
+PY
+}
+
+# awdl0 shares the Wi-Fi MAC: the d11 core ACKs only frames addressed to its
+# own MAC and only matches ACKs sent back to it, so a separate AWDL address
+# loses every ACK in both directions. Override with $OMDROP_CONF/awdl-mac.
+CONF=${OMDROP_CONF:-/etc/omdrop}
+MAC=$(cat "$CONF/awdl-mac" 2>/dev/null || true)
+[[ -n "$MAC" ]] || MAC=$(perm_mac)
+LL=$(eui64_ll "$MAC")
+
+if ! ip link show "$IF" >/dev/null 2>&1; then
+  ip tuntap add dev "$IF" mode tap
+fi
+
+if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
+  nmcli device set "$IF" managed no >/dev/null 2>&1 || true
+fi
+
+ip link set dev "$IF" down 2>/dev/null || true
+ip link set dev "$IF" address "$MAC" mtu 1484
+ip link set dev "$IF" up promisc on allmulticast on
+ip -6 addr replace "${LL}/64" dev "$IF" scope link nodad
+
+echo "awdl0 ready: mac=$MAC ll=$LL"

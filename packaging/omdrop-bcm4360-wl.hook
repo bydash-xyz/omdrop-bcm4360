@@ -1,0 +1,15 @@
+# broadcom-wl-dkms ships a pristine wl_linux.c; re-apply the AWDL shim patch
+# and rebuild whenever it is installed or upgraded. The running module is not
+# reloaded: that drops Wi-Fi, so it waits for a reboot or a manual reload.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = broadcom-wl-dkms
+Target = omdrop-bcm4360
+
+[Action]
+Description = Applying the AirDrop patch to broadcom-wl...
+When = PostTransaction
+Exec = /usr/lib/omdrop/wl/apply.sh
+Depends = dkms

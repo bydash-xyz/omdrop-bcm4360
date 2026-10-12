@@ -1,0 +1,42 @@
+omdrop-bcm4360
+Copyright (C) 2026 Dash Shi and contributors
+Licensed under the GNU General Public License, version 2 only (see LICENSE).
+
+Files taken from omdrop-awdl
+----------------------------
+These files come from omdrop-awdl 0.9.1, https://github.com/brentkearney/omdrop-awdl,
+by Brent Kearney and contributors, licensed GPL-2.0-only:
+
+  userspace/send-to-peer           unchanged
+  userspace/awdl-airdrop-adv.py    unchanged
+  userspace/ble-airdrop-adv.py     unchanged
+  userspace/awdl_debug.py          unchanged
+  userspace/airdrop-send.py        changed: Pillow is imported only for the
+                                   optional Ask thumbnail, so a missing
+                                   python-pillow no longer fails the send
+  userspace/awdl_identity.py       changed: finds a Wi-Fi interface driven by
+                                   wl, and skips radiotap0
+  userspace/awdl-mdns-respond.py   changed: also answers the querier by
+                                   unicast, interleaved with the multicast
+                                   burst
+
+These files are derived from omdrop-awdl's and rewritten for this backend:
+
+  userspace/omdrop-discoverable    the helper contract, supervisor lifecycle
+                                   and teardown; the radio parts are new
+  userspace/awdl-up                creates awdl0 as a TAP interface instead of
+                                   a firmware AWDL interface
+  packaging/awdl0.service
+  packaging/99-awdl-unmanaged.conf
+  packaging/io.github.bxshi.omdrop-bcm4360.policy
+
+Broadcom wl
+-----------
+wl/wl_linux.patch modifies wl_linux.c from Broadcom's 802.11 Linux STA driver
+6.30.223.271 (as packaged by Arch Linux's broadcom-wl-dkms). That file is
+Copyright (C) Broadcom Corporation and distributed under the ISC-style
+permission notice in its header. Broadcom's proprietary wlc_hybrid.o_shipped
+is not included in this repository and is not modified; it is linked as
+installed by broadcom-wl-dkms, under Broadcom's own licence.
+
+Not affiliated with Apple or Broadcom. AirDrop is a trademark of Apple Inc.
