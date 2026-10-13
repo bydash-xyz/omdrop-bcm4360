@@ -1,3 +1,4 @@
+import os
 import json
 import py_compile
 import shutil
@@ -124,11 +125,12 @@ class SupervisorLifecycleTests(unittest.TestCase):
         time.sleep(0.05)
         return process
 
-    def run_fragment(self, body):
+    def run_fragment(self, body, supervisor_uid=os.getuid()):
         source = HELPER.read_text()
         start = source.index("supervisor_pid(){")
         fragment = source[start:source.index("cmd_start(){", start)]
-        harness = f"set -uo pipefail\nRUN={self.run_dir}\nSELF={self.helper}\n{fragment}\n{body}\n"
+        uid_line = "" if supervisor_uid is None else f"SUPERVISOR_UID={supervisor_uid}\n"
+        harness = f"set -uo pipefail\nRUN={self.run_dir}\nSELF={self.helper}\n{uid_line}{fragment}\n{body}\n"
         return subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
 
     def test_recorded_supervisor_is_recognized(self):
@@ -181,6 +183,20 @@ supervise 0 0
         process.terminate()
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertEqual((self.run_dir / "reason").read_text(), "stopped")
+
+    def test_a_lookalike_process_from_another_uid_is_ignored(self):
+        self.helper.write_text("#!/usr/bin/env bash\ntrap '' TERM\nsleep 30\n")
+        lookalike = self.spawn("__supervise", "0", "0")
+        supervisor_uid = None if os.getuid() != 0 else 65534
+        started = time.monotonic()
+        result = self.run_fragment(
+            f"supervisor_pids; kill -TERM {lookalike.pid}; wait_supervisors_gone",
+            supervisor_uid=supervisor_uid,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIsNone(lookalike.poll())
 
 
 if __name__ == "__main__":

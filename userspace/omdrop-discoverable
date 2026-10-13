@@ -18,6 +18,7 @@ export OMDROP_CONF="$CONF"
 IF=awdl0
 RUN=/run/awdl-discoverable
 LOG=$RUN/log
+SUPERVISOR_UID=0
 ADV_COUNT=12
 ADV_INTERVAL=5
 ADV_FLAGS=${AWDL_ADV_FLAGS:-137}
@@ -306,14 +307,19 @@ supervise_entry(){
 supervisor_pid(){ cat "$RUN/supervisor" 2>/dev/null; }
 
 supervisor_pids(){
-  local proc i
+  local proc i k ruid _
   local -a argv=()
   for proc in /proc/[0-9]*; do
     argv=()
-    mapfile -d '' -t argv < "$proc/cmdline" 2>/dev/null || continue
+    mapfile -d '' -t argv 2>/dev/null < "$proc/cmdline" || continue
     for (( i = 0; i + 1 < ${#argv[@]}; i++ )); do
       if [[ ${argv[i]} == "$SELF" && ${argv[i + 1]} == __supervise ]]; then
-        printf '%s\n' "${proc##*/}"
+        while IFS=$'\t ' read -r k ruid _; do
+          if [[ $k == Uid: ]]; then
+            [[ $ruid == "${SUPERVISOR_UID:-0}" ]] && printf '%s\n' "${proc##*/}"
+            break
+          fi
+        done 2>/dev/null < "$proc/status"
         break
       fi
     done
