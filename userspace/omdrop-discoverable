@@ -26,6 +26,8 @@ log(){
   local line
   line="$(date -u +%H:%M:%SZ) $*"
   printf '%s\n' "$line" >&2
+  # The supervisor's stderr already is $LOG (cmd_start redirects it).
+  [[ ${LOG_IS_STDERR:-0} == 1 ]] && return 0
   [[ -d $RUN && -w $RUN ]] && printf '%s\n' "$line" >> "$LOG" 2>/dev/null
   return 0
 }
@@ -80,7 +82,14 @@ kill_children(){
   rm -f "$snapshot"
 }
 
+# Bluetooth carries the wake advert. `on` turns it on if it has to and records
+# what it found in $RUN/bluetooth.saved; `off` puts back only what `on`
+# changed, so Bluetooth someone was already using stays on.
 ble_up(){
+  local active=0 blocked=0
+  systemctl is-active --quiet bluetooth.service 2>/dev/null && active=1
+  rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes' && blocked=1
+  [[ -f $RUN/bluetooth.saved ]] || put_state bluetooth.saved "$active $blocked"
   rfkill unblock bluetooth 2>/dev/null || true
   systemctl start bluetooth.service 2>/dev/null || true
   local i
@@ -95,23 +104,26 @@ ble_up(){
   sleep 0.3
 }
 
-ble_down_if_idle(){
-  if systemctl is-active --quiet bluetooth.service 2>/dev/null; then
-    if command -v bluetoothctl >/dev/null 2>&1; then
-      if timeout 1 bluetoothctl devices Connected </dev/null 2>/dev/null | grep -q '^Device '; then
-        return 0
-      fi
+ble_restore(){
+  local saved active blocked
+  saved=$(cat "$RUN/bluetooth.saved" 2>/dev/null) || return 0
+  rm -f "$RUN/bluetooth.saved"
+  read -r active blocked <<< "$saved"
+  if [[ $active == 0 ]]; then
+    # Started for the session; leave it alone if something connected since.
+    if timeout 1 bluetoothctl devices Connected </dev/null 2>/dev/null | grep -q '^Device '; then
+      return 0
     fi
     systemctl stop bluetooth.service 2>/dev/null || true
   fi
-  rfkill block bluetooth 2>/dev/null || true
+  [[ $blocked == 1 ]] && rfkill block bluetooth 2>/dev/null
+  return 0
 }
 
-# Everything the session changed outside its own processes, undone in reverse.
 session_release(){
   powersave_release
   wifi_release
-  ble_down_if_idle
+  ble_restore
 }
 
 mdns_want(){ cat /proc/sys/kernel/hostname 2>/dev/null; }
@@ -189,6 +201,7 @@ supervise_entry(){
   [[ -n $want && $want =~ ^[0-9a-f]{32}$ && $want == "$got" ]] \
     || die 2 "__supervise is internal; use: $0 start <seconds>"
   rm -f "$RUN/supervisor.token"
+  LOG_IS_STDERR=1
   is_uint "$1" || die 2 "__supervise: deadline must be a number"
   supervise "$1" "$2"
 }
