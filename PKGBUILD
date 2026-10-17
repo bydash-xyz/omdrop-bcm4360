@@ -10,7 +10,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='AirDrop radio backend for Omdrop on Broadcom BCM4360 Macs (SoftMAC AWDL over broadcom-wl)'
 arch=('x86_64')
-url='https://github.com/bxshi/omdrop-bcm4360'
+url='https://github.com/bydash-xyz/omdrop-bcm4360'
 license=('GPL-2.0-only')
 depends=('broadcom-wl-dkms' 'dkms' 'bash' 'python' 'iproute2' 'iw' 'polkit'
          'bluez' 'python-dbus' 'python-gobject'
@@ -40,8 +40,8 @@ package() {
   install -Dm644 -t "$lib/wl" wl/wl_linux.patch wl/blob-syms.txt wl/README.md
   install -Dm644 packaging/awdl0.service "$pkgdir/usr/lib/systemd/system/awdl0.service"
   install -Dm644 packaging/99-awdl-unmanaged.conf "$pkgdir/usr/lib/NetworkManager/conf.d/99-awdl-unmanaged.conf"
-  install -Dm644 packaging/io.github.bxshi.omdrop-bcm4360.policy \
-    "$pkgdir/usr/share/polkit-1/actions/io.github.bxshi.omdrop-bcm4360.policy"
+  install -Dm644 packaging/io.github.bydash-xyz.omdrop-bcm4360.policy \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.bydash-xyz.omdrop-bcm4360.policy"
   install -Dm644 packaging/omdrop-bcm4360-wl.hook "$pkgdir/usr/share/libalpm/hooks/omdrop-bcm4360-wl.hook"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE
   install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/how-it-works.md

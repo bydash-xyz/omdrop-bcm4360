@@ -131,7 +131,9 @@ class SupervisorLifecycleTests(unittest.TestCase):
         start = source.index("supervisor_pid(){")
         fragment = source[start:source.index("cmd_start(){", start)]
         uid_line = "" if supervisor_uid is None else f"SUPERVISOR_UID={supervisor_uid}\n"
-        harness = f"set -uo pipefail\nRUN={self.run_dir}\nSELF={self.helper}\n{uid_line}{fragment}\n{body}\n"
+        # A live omdrop-core window on the test machine must not count.
+        harness = (f"set -uo pipefail\nRUN={self.run_dir}\nSELF={self.helper}\n{uid_line}{fragment}\n"
+                   f"CORE_RADIO={self.root}/no-omdrop-core\n{body}\n")
         return subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
 
     def test_recorded_supervisor_is_recognized(self):

@@ -11,9 +11,9 @@
 -->
 <policyconfig>
   <vendor>omdrop-bcm4360</vendor>
-  <vendor_url>https://github.com/bxshi/omdrop-bcm4360</vendor_url>
+  <vendor_url>https://github.com/bydash-xyz/omdrop-bcm4360</vendor_url>
 
-  <action id="io.github.bxshi.omdrop-bcm4360.discover">
+  <action id="io.github.bydash-xyz.omdrop-bcm4360.discover">
     <description>Make this computer visible to nearby Apple devices</description>
     <message>Authentication is required to change AirDrop discoverability</message>
     <defaults>

@@ -10,7 +10,7 @@
 
 [Unit]
 Description=Create and configure awdl0 (SoftMAC AWDL on BCM4360)
-Documentation=https://github.com/bxshi/omdrop-bcm4360
+Documentation=https://github.com/bydash-xyz/omdrop-bcm4360
 # The Wi-Fi interface must exist and hold its permanent MAC before awdl0 can be
 # derived from it; NetworkManager is what would otherwise randomise it.
 # awdl-up finds the interface by driver, so no device unit is named here: the

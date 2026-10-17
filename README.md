@@ -66,7 +66,7 @@ It conflicts with `brcmfmac-awdl-dkms` (Apple Silicon Macs) and `omdrop-owl`
 ## Install
 
 ```sh
-git clone https://github.com/bxshi/omdrop-bcm4360
+git clone https://github.com/bydash-xyz/omdrop-bcm4360
 cd omdrop-bcm4360
 makepkg -si
 ```
