@@ -27,6 +27,8 @@ ALLOWED_MACS = {
     "ff:ff:ff:ff:ff:ff",
     "33:33:00:00:00:fb",  # IPv6 mDNS multicast
     "e2:9d:03:6c:58:23",  # omdrop-awdl's own example in send-to-peer
+    # Fixtures in the send-to-peer tests taken from omdrop-awdl, public there.
+    "aa:50:8e:d9:c9:ce", "7e:49:49:fe:ea:4e", "02:11:22:33:44:55",
     "xx:xx:xx:xx:xx:xx",
 }
 ALLOWED_IPV4 = {

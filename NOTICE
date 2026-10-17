@@ -4,7 +4,7 @@ Licensed under the GNU General Public License, version 2 only (see LICENSE).
 
 Files taken from omdrop-awdl
 ----------------------------
-These files come from omdrop-awdl 0.9.1, https://github.com/brentkearney/omdrop-awdl,
+These files come from omdrop-awdl 0.10.0, https://github.com/netmojo-systems/omdrop-awdl,
 by Brent Kearney and contributors, licensed GPL-2.0-only:
 
   userspace/send-to-peer           unchanged
@@ -22,13 +22,19 @@ by Brent Kearney and contributors, licensed GPL-2.0-only:
 
 These files are derived from omdrop-awdl's and rewritten for this backend:
 
-  userspace/omdrop-discoverable    the helper contract, supervisor lifecycle
-                                   and teardown; the radio parts are new
+  userspace/omdrop-discoverable    the helper contract, supervisor lifecycle,
+                                   teardown, and coexistence with omdrop-core's
+                                   window; the radio parts are new
+  userspace/bcm4360-radio.sh       run_dir (the run directory repair)
   userspace/awdl-up                creates awdl0 as a TAP interface instead of
                                    a firmware AWDL interface
   packaging/awdl0.service
   packaging/99-awdl-unmanaged.conf
   packaging/io.github.bxshi.omdrop-bcm4360.policy
+
+Tests taken from omdrop-awdl: tests/test_sender_name.py,
+tests/test_announced_port.py and tests/test_name_lookup.py unchanged;
+tests/test_core_coexistence.py adapted to this helper.
 
 Broadcom wl
 -----------

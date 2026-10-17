@@ -50,6 +50,32 @@ nudge_peers(){
   done
 }
 
+# Make $RUN a directory only root can change before root writes in it (taken
+# from omdrop-awdl's omdrop-broadcom.sh). Never follows a link in place of the
+# directory; if anything in it is a link, not root's, or writable by others,
+# takes group and other write away and removes those entries: contents others
+# could have written are not trusted after a chmod. Run as root.
+run_dir(){
+  local bad
+  # /run is root's, so a link in place of the directory is not ours to follow.
+  if [[ -L $RUN ]]; then rm -f -- "$RUN" || return 1; fi
+  mkdir -p -m 755 -- "$RUN" 2>/dev/null
+  [[ -d $RUN && ! -L $RUN ]] || return 1
+  bad=$(find "$RUN" -maxdepth 1 \( -type l -o ! -user "$EUID" -o -perm /022 \) -print -quit) \
+    || return 1
+  [[ -n $bad ]] || return 0
+  [[ -O $RUN ]] || chown -h -- "$EUID" "$RUN" || return 1
+  chmod go-w -- "$RUN" || return 1
+  find "$RUN" -mindepth 1 -maxdepth 1 \( -type l -o ! -user "$EUID" -o -perm /022 \) \
+    -exec rm -rf -- {} + || return 1
+  log "repaired $RUN: took group and other write away, removed links and entries others owned or could write"
+}
+need_run_dir(){
+  run_dir && return 0
+  printf '%s\n' "$(date -u +%H:%M:%SZ) $RUN is not a directory only root can write, and could not be made one" >&2
+  exit 3
+}
+
 # Write a file of ours into the run directory: a fresh mktemp name renamed into
 # place, never a fixed name opened after rm -f (backend-contract.md).
 put_state(){

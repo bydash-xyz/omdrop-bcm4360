@@ -15,10 +15,7 @@ HEARTBEAT=$RUN/bcm4360.heartbeat
 log(){ printf '%s\n' "$*" >&2; }
 die(){ local rc=$1; shift; log "$*"; exit "$rc"; }
 need_root(){ (( EUID == 0 )) || die 2 "the $1 hook needs root"; }
-need_run_dir(){
-  [[ -d $RUN && ! -L $RUN && $(stat -c %u "$RUN") == 0 ]] \
-    || die 3 "AirDrop's run directory isn't ready."
-}
+# need_run_dir comes from bcm4360-radio.sh: core repairs the directory too.
 
 # shellcheck source=bcm4360-radio.sh
 . "$LIB/bcm4360-radio.sh" || die 2 "cannot read $LIB/bcm4360-radio.sh"

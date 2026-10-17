@@ -10,6 +10,9 @@
 #   omdrop-discoverable probe --json       backend, version, hardware and what is missing (unprivileged)
 #   omdrop-discoverable diag               interface counters
 set -uo pipefail
+# pkexec keeps the caller's umask. Everything this creates under $RUN is read
+# by `status` as the user and must be written by root alone.
+umask 022
 
 SELF="$(readlink -f "$0")"
 LIB="$(cd "$(dirname "$SELF")" && pwd)"
@@ -37,6 +40,9 @@ now(){ date +%s; }
 # The radio: interface detection, the Wi-Fi pin, power save, the probe.
 # shellcheck source=bcm4360-radio.sh
 . "$LIB/bcm4360-radio.sh" || { echo "$0: cannot read $LIB/bcm4360-radio.sh" >&2; exit 2; }
+# Root writes under $RUN (log appends there): make it a directory only root can
+# change first, removing links and entries others own or could write.
+if [[ $EUID -eq 0 ]]; then need_run_dir; fi
 
 need_root(){ [[ $EUID -eq 0 ]] || die 2 "needs root: pkexec $0 $*"; }
 is_uint(){ [[ $1 =~ ^(0|[1-9][0-9]{0,11})$ ]]; }
@@ -65,21 +71,57 @@ spawn(){
   log "started $tag (pid $!)"
 }
 
+# Idempotent by construction. Two teardowns can run at once -- `stop` TERMs the
+# supervisor, whose own trap also calls this -- and the old version read
+# $RUN/pids TWICE with a sleep between, so the loser died on "No such file or
+# directory" partway through ("stopped" logged twice). A
+# half-run teardown left the window's state inconsistent. `mv` is atomic: the
+# winner takes the list and the loser sees no file and returns quietly, so the
+# whole teardown happens exactly once no matter how many callers arrive.
+#
+# omdrop-core's root helper shares this run directory and writes its lines as
+# `<pid> <tag> <start time>`. A pid alone may have been reused since by any
+# process; with the start time it names exactly one, so a line that has one is
+# signalled only while /proc still shows that process (security review,
+# LEGACY-START-OVER-CORE-WINDOW). Our own lines carry no start time.
 kill_children(){
   local pidfile=$RUN/pids snapshot=$RUN/pids.dying.$$
   [[ -f $pidfile ]] || return 0
   mv "$pidfile" "$snapshot" 2>/dev/null || return 0
-  local pid tag
-  while read -r pid tag; do
-    [[ -n ${pid:-} ]] || continue
+  local pid tag start
+  while read -r pid tag start; do
+    same_process "${pid:-}" "${start:-}" || continue
     kill -TERM "$pid" 2>/dev/null && log "stopped $tag (pid $pid)"
   done < "$snapshot"
-  sleep 0.5
-  while read -r pid tag; do
-    [[ -n ${pid:-} ]] || continue
+  sleep 1
+  while read -r pid tag start; do
+    same_process "${pid:-}" "${start:-}" || continue
     kill -KILL "$pid" 2>/dev/null
   done < "$snapshot"
   rm -f "$snapshot"
+}
+
+# start_time <pid>: the process's start time in clock ticks since boot, field
+# 22 of /proc/<pid>/stat. Counted after the command name, which is in
+# parentheses and may itself hold spaces and parentheses.
+start_time(){
+  local stat
+  local -a f=()
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  read -r -a f <<<"${stat##*) }"
+  printf '%s' "${f[19]:-}"
+}
+
+# same_process <pid> [start time]: whether a pids line still names a process
+# that may be signalled. Only a positive pid: kill(1) reads 0 as our own
+# process group and -1 as every process. With a start time, only the process
+# that started then; without, whatever has the pid, as this helper always did.
+same_process(){
+  [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  [[ -z $2 ]] && return 0
+  local now
+  now=$(start_time "$1") || return 1
+  [[ -n $now && $now == "$2" ]]
 }
 
 # Bluetooth carries the wake advert. `on` turns it on if it has to and records
@@ -206,45 +248,124 @@ supervise_entry(){
   supervise "$1" "$2"
 }
 
-supervisor_pid(){ cat "$RUN/supervisor" 2>/dev/null; }
+# The pid only: omdrop-core's root helper, which shares this run directory,
+# writes `<pid> <start time>` here.
+supervisor_pid(){ local pid _; { read -r pid _ < "$RUN/supervisor"; } 2>/dev/null; printf '%s' "${pid:-}"; }
 
-supervisor_pids(){
-  local proc i k ruid _
+# Enumerate by exact argv pairs instead of grepping /proc/*/cmdline. Omarchy's
+# small grep replacement does not search those NUL-separated procfs files, so
+# the old predicate declared every successfully spawned supervisor dead. Each
+# retry then created another supervisor while the caller reported failure.
+#
+# Match only processes whose real UID is root's (SUPERVISOR_UID). Any local
+# user can start a process whose argv contains "$SELF __supervise" and ignore
+# TERM; matching it would let that process hold `stop` in wait_supervisors_gone
+# for the full 10 s and log that a supervisor ignored TERM. Read the real UID
+# from /proc/<pid>/status rather than stat'ing /proc/<pid>: the directory carries
+# the effective UID, and `status` runs as the unprivileged user so `[[ -O ]]`
+# would reject the root supervisor.
+is_supervisor(){
+  local i k ruid _
   local -a argv=()
-  for proc in /proc/[0-9]*; do
-    argv=()
-    mapfile -d '' -t argv 2>/dev/null < "$proc/cmdline" || continue
-    for (( i = 0; i + 1 < ${#argv[@]}; i++ )); do
-      if [[ ${argv[i]} == "$SELF" && ${argv[i + 1]} == __supervise ]]; then
-        while IFS=$'\t ' read -r k ruid _; do
-          if [[ $k == Uid: ]]; then
-            [[ $ruid == "${SUPERVISOR_UID:-0}" ]] && printf '%s\n' "${proc##*/}"
-            break
-          fi
-        done 2>/dev/null < "$proc/status"
-        break
-      fi
-    done
+  mapfile -d '' -t argv 2>/dev/null < "$1/cmdline" || return 1
+  for (( i = 0; i + 1 < ${#argv[@]}; i++ )); do
+    [[ ${argv[i]} == "$SELF" && ${argv[i + 1]} == __supervise ]] || continue
+    while IFS=$'\t ' read -r k ruid _; do
+      [[ $k == Uid: ]] && { [[ $ruid == "${SUPERVISOR_UID:-0}" ]]; return; }
+    done 2>/dev/null < "$1/status"
+    return 1
   done
+  return 1
+}
+supervisor_pids(){
+  local proc
+  for proc in /proc/[0-9]*; do
+    is_supervisor "$proc" && printf '%s\n' "${proc##*/}"
+  done
+  return 0
 }
 
+# omdrop-core's root helper runs the same window from the same run directory
+# (its docs/backend-contract.md). Its supervisor is that binary, exec'd as
+# itself and running as root, so its argv[0] and argv[1] are fixed. Matched by
+# position and owner, not anywhere in argv: a root process this helper runs
+# for any user, such as a 600 s `diag`, used to carry whatever argv tail the
+# user chose (security review, RADIO-ARGV-PAIR-ANYWHERE).
+CORE_RADIO=/usr/lib/omdrop-core/omdrop-radio
+CORE_UID=0
+is_core_supervisor(){
+  local key= real= eff= _
+  local -a argv=()
+  mapfile -d '' -t argv < "$1/cmdline" 2>/dev/null || return 1
+  [[ ${argv[0]:-} == "$CORE_RADIO" && ${argv[1]:-} == __supervise ]] || return 1
+  while read -r key real eff _; do
+    [[ $key == Uid: ]] && break
+  done 2>/dev/null < "$1/status"
+  [[ $key == Uid: && $real == "$CORE_UID" && $eff == "$CORE_UID" ]]
+}
+core_supervisor_pids(){
+  local proc
+  for proc in /proc/[0-9]*; do
+    is_core_supervisor "$proc" && printf '%s\n' "${proc##*/}"
+  done
+  return 0
+}
+
+# /proc, not `kill -0`: status runs as the unprivileged user and signalling a
+# root process fails with EPERM, which reported a live window as expired. A
+# window omdrop-core's helper opened is live too.
+supervisor_alive(){
+  local recorded owned
+  recorded=$(supervisor_pid)
+  [[ $recorded =~ ^[1-9][0-9]*$ && -d /proc/$recorded ]] || return 1
+  while read -r owned; do
+    [[ $owned == "$recorded" ]] && return 0
+  done < <(supervisor_pids; core_supervisor_pids)
+  return 1
+}
+
+# Every supervisor of the window, ours and omdrop-core's, as `<pid> <start
+# time>`: what `stop` ends.
+window_supervisors(){
+  local p t
+  while read -r p; do
+    t=$(start_time "$p") && [[ -n $t ]] && printf '%s %s\n' "$p" "$t"
+  done < <(supervisor_pids; core_supervisor_pids)
+}
+
+# signal_supervisor <signal> <pid> <start time>: only while the pid is still
+# the process window_supervisors listed -- same start time, still a supervisor
+# by argv and owner -- checked immediately before the signal, so a pid reused
+# since is never signalled.
+signal_supervisor(){
+  [[ -n $3 ]] && same_process "$2" "$3" || return 1
+  is_supervisor "/proc/$2" || is_core_supervisor "/proc/$2" || return 1
+  kill "-$1" "$2" 2>/dev/null
+}
+
+# A TERMed supervisor still runs its teardown (kill_children alone takes a
+# second), so "signalled" is not "gone". Poll until none is left, ours or
+# omdrop-core's, up to 10 s.
 wait_supervisors_gone(){
   local i
-  for i in $(seq 1 50); do
-    [[ -z $(supervisor_pids) ]] && return 0
+  for (( i = 0; i < 50; i++ )); do
+    [[ -z $(supervisor_pids; core_supervisor_pids) ]] && return 0
     sleep 0.2
   done
   return 1
 }
 
-supervisor_alive(){
-  local recorded owned
-  recorded=$(supervisor_pid)
-  [[ -n ${recorded:-} && -d /proc/$recorded ]] || return 1
-  while read -r owned; do
-    [[ $owned == "$recorded" ]] && return 0
-  done < <(supervisor_pids)
-  return 1
+# --- commands ---------------------------------------------------------------
+# awdl0 up with its link-local, or exit 4. The daemon that carries its frames
+# is the supervisor's child.
+radio_up(){
+  if ! awdl0_ready && driver_loaded; then
+    "$LIB/awdl-up" >/dev/null 2>&1 || true
+  fi
+  if ! awdl0_ready; then
+    printf no_awdl0 > "$RUN/reason"
+    die 4 "AirDrop's radio interface (awdl0) could not be started."
+  fi
 }
 
 cmd_start(){
@@ -255,6 +376,17 @@ cmd_start(){
   exec 9>"$RUN/start.lock"
   if ! flock -n 9; then
     log "another start is already in its gate; not racing it"
+    exit 5
+  fi
+
+  # A window omdrop-core's helper opened is not ours to extend or replace:
+  # carrying on would kill its children and open a second window. Its
+  # deadline is left as it is; `stop` from either helper ends it.
+  local core
+  core=$(core_supervisor_pids)
+  if [[ -n $core ]]; then
+    log "omdrop-core's helper is supervising this window (pid ${core//$'\n'/ }); leaving it alone"
+    log "Already discoverable through omdrop-core; that window was not changed."
     exit 5
   fi
 
@@ -273,13 +405,7 @@ cmd_start(){
   wait_supervisors_gone || die 3 "a previous AirDrop session is still shutting down"
   kill_children
 
-  if ! awdl0_ready && driver_loaded; then
-    "$LIB/awdl-up" >/dev/null 2>&1 || true
-  fi
-  if ! awdl0_ready; then
-    printf no_awdl0 > "$RUN/reason"
-    die 4 "AirDrop's radio interface (awdl0) could not be started."
-  fi
+  radio_up
 
   rx_mark 0
   rx_packets > "$RUN/rx_base"
@@ -310,14 +436,21 @@ cmd_start(){
 cmd_stop(){
   need_root stop
   mkdir -p "$RUN"
-  local p
-  while read -r p; do
-    [[ -n ${p:-} ]] && kill -TERM "$p" 2>/dev/null
-  done < <(supervisor_pids)
-  # Return only once the supervisors are gone: their teardown must not land
-  # on a session started right after this stop.
+  # Every supervisor of the window, ours and omdrop-core's: `start` leaves a
+  # window core opened alone and points here, so stop has to end it too.
+  # Core's supervisor stops its own children on TERM, as ours does.
+  local p t
+  while read -r p t; do
+    signal_supervisor TERM "${p:-}" "${t:-}"
+  done < <(window_supervisors)
+  # Return only once they are gone: their teardown must not land on a session
+  # started right after this stop. A KILLed supervisor cannot stop its
+  # children, so kill_children does, from the pids each recorded.
   if ! wait_supervisors_gone; then
-    while read -r p; do [[ -n ${p:-} ]] && kill -KILL "$p" 2>/dev/null; done < <(supervisor_pids)
+    while read -r p t; do
+      signal_supervisor KILL "${p:-}" "${t:-}"
+    done < <(window_supervisors)
+    log "a supervisor ignored TERM for 10 s; killed it"
   fi
   kill_children
   session_release
@@ -390,13 +523,20 @@ cmd_diag(){
   exit 0
 }
 
+# Extra arguments are refused, not ignored: polkit authorizes the program, not
+# its argv, and a long-lived root process must not carry a forged argv tail
+# such as another program's `<path> __supervise`.
+usage(){
+  printf 'usage: %s start <seconds> | stop | status [--json] | peers | probe --json | diag [seconds]\n' "$0" >&2
+  exit 2
+}
 case "${1:-}" in
-  start)  shift; cmd_start "$@" ;;
-  stop)   cmd_stop ;;
-  status) shift; cmd_status "$@" ;;
-  peers)  cmd_peers ;;
-  probe)  shift; cmd_probe "$@" ;;
-  diag)   shift; cmd_diag "$@" ;;
-  __supervise) shift; supervise_entry "$@" ;;
-  *) printf 'usage: %s start <seconds> | stop | status [--json] | peers | probe --json | diag\n' "$0" >&2; exit 2 ;;
+  start)  (( $# <= 2 )) || usage; shift; cmd_start "$@" ;;
+  stop)   (( $# == 1 )) || usage; cmd_stop ;;
+  status) (( $# <= 2 )) || usage; shift; cmd_status "$@" ;;
+  peers)  (( $# == 1 )) || usage; cmd_peers ;;
+  probe)  (( $# <= 2 )) || usage; shift; cmd_probe "$@" ;;
+  diag)   (( $# <= 2 )) || usage; shift; cmd_diag "$@" ;;
+  __supervise) (( $# <= 3 )) || usage; shift; supervise_entry "$@" ;;
+  *) usage ;;
 esac
