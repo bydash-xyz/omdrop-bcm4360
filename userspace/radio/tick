@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Radio backend hook `tick <seq>` (omdrop-core's docs/backend-contract.md),
 # BCM4360: once per interval, prove the daemon is alive and tell it the window
-# still is (the heartbeat), re-make awdl0 if it lost its link-local, and nudge
-# known peers so their neighbour entries stay fresh.
+# still is (the heartbeat), keep its log bounded, re-make awdl0 if it lost its
+# link-local, and nudge known peers so their neighbour entries stay fresh.
 #
 # Exit 0: done.
 #      2: usage, or not root.
@@ -22,6 +22,7 @@ need_root tick
 need_run_dir
 daemon_active || die 4 "AirDrop's radio daemon stopped."
 put_state bcm4360.heartbeat "$1"
+cap_log awdld.log
 awdl0_ready || "$LIB/awdl-up" >&2 || log "awdl0 has no link-local address"
 freq=$(infra_freq)
 # About once a minute while it lasts; the pin should keep this from happening.

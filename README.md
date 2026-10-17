@@ -65,6 +65,13 @@ It conflicts with `brcmfmac-awdl-dkms` (Apple Silicon Macs) and `omdrop-owl`
 
 ## Install
 
+From a release: download `PKGBUILD` and `omdrop-bcm4360.install` from the
+[latest release](https://github.com/bydash-xyz/omdrop-bcm4360/releases/latest)
+into an empty directory and run `makepkg -si` there. That PKGBUILD fetches the
+release's source tarball and checks it against a pinned sha256.
+
+Or from a clone:
+
 ```sh
 git clone https://github.com/bydash-xyz/omdrop-bcm4360
 cd omdrop-bcm4360
@@ -73,7 +80,10 @@ makepkg -si
 
 The package's pacman hook patches and rebuilds the installed `broadcom-wl-dkms`,
 and does so again whenever that package is upgraded (an upgrade replaces the
-patched `wl_linux.c` with Broadcom's). Load the patched module
+patched `wl_linux.c` with Broadcom's). It patches only a Broadcom blob it was
+tested with, matched by sha256: the patch uses fixed offsets into the blob's
+private structures, so on any other blob it refuses and leaves the stock driver,
+and your Wi-Fi, as they are. Load the patched module
 (this drops Wi-Fi for ~15 s), or reboot:
 
 ```sh
@@ -102,6 +112,7 @@ Optional files in `/etc/omdrop/`:
 | `pin-wifi` | `1` | `0`: don't pin Wi-Fi to an access point on the AWDL channel |
 | `awdl-freq` | `5745` | AWDL 5 GHz channel frequency in MHz (5745 = channel 149) |
 | `infra-iface` | detected | the Wi-Fi interface `wl` drives |
+| `af-log` | `0` | `1`: log every AWDL action frame to `/run/awdl-discoverable/af.log` (rolls over at 1 MiB), for `airdrop-send.py --af-log` and debugging |
 
 The daemon reads more knobs from the same directory for experiments (for
 example `tx-rate`, `tx-schedule`, `addba-status`, `rssi-sync-threshold`); grep

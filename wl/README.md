@@ -7,7 +7,7 @@ it is neither redistributed nor modified.
 
 | File | What |
 |---|---|
-| `wl_linux.patch` | Raw 802.11 TX on `radiotap0` through `wlc_send80211_specified` (honours the radiotap Rate field, OFDM 6-54 Mbps), `.ndo_siocdevprivate` for wl iovars, and `/proc/brcm_awdl0` (read/write the d11 AMT, MHF, mctrl, SHM; create an SCB). |
+| `wl_linux.patch` | Raw 802.11 TX on `radiotap0` through `wlc_send80211_specified` (honours the radiotap Rate field, OFDM 6-54 Mbps), `.ndo_siocdevprivate` for wl iovars, and `/proc/brcm_awdl0`, mode 0600 because it shows peer addresses (read/write the d11 AMT, MHF, mctrl, SHM; create an SCB). |
 | `blob-syms.txt` | The blob's internal `wlc_*` functions those hooks call. |
 | `gen-syms-h.sh` | Writes `awdl_blob_syms.h`: for each name, `asm(".set wlc_X, wlc_attach+OFF")`, with OFF read from `nm` of the stock blob. The blob has one `.text` section, so gcc's direct calls become relocations against the global `wlc_attach` plus that offset, resolved at module load. (`ld --defsym` doesn't work here: in the module's `ld -r` link it yields absolute symbols.) |
 | `apply.sh` | Backs up `wl_linux.c`, puts back a stock blob if an older version of this script patched it, patches the shim, generates the header, `dkms build/install`. |

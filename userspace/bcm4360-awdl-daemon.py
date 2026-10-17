@@ -197,6 +197,10 @@ def stop_monitor():
         pass
 
 
+# The action-frame log, when enabled, rolls over at this size.
+AF_LOG_MAX = 1 << 20
+
+
 class AwdlSoftMacDaemon:
     def __init__(self, awdl_if="awdl0", mon_if="radiotap0", run_dir="/run/awdl-discoverable", port=8771, adv_flags=137):
         self.awdl_if = awdl_if
@@ -206,6 +210,7 @@ class AwdlSoftMacDaemon:
         self.adv_flags = adv_flags
         self.heartbeat = None
         self.heartbeat_timeout = 60.0
+        self.af_log = ident.knob("af-log", "0") == "1"
         os.makedirs(self.run_dir, exist_ok=True)
 
         self.self_mac = ident.mac_of(self.awdl_if)
@@ -666,13 +671,22 @@ class AwdlSoftMacDaemon:
             except OSError:
                 pass
 
-        # Log action frame for awdl-resolve / diagnostics
-        af_log = os.path.join(self.run_dir, "af.log")
-        try:
-            with open(af_log, "a") as f:
-                f.write(f"{time.time():.6f} 5745 {src_str} {body.hex()}\n")
-        except OSError:
-            pass
+        # Every action frame, for airdrop-send.py --af-log and diagnostics.
+        # Off unless $OMDROP_CONF/af-log is 1: busy Apple devices send several
+        # a second, and /run is RAM. Even then capped at AF_LOG_MAX, keeping
+        # the previous file as af.log.1.
+        if self.af_log:
+            af_log = os.path.join(self.run_dir, "af.log")
+            try:
+                if os.path.getsize(af_log) > AF_LOG_MAX:
+                    os.replace(af_log, af_log + ".1")
+            except OSError:
+                pass
+            try:
+                with open(af_log, "a") as f:
+                    f.write(f"{time.time():.6f} 5745 {src_str} {body.hex()}\n")
+            except OSError:
+                pass
 
     def answer_addba(self, peer_mac, body):
         # A peer opening a data path to us first asks for a Block Ack session,

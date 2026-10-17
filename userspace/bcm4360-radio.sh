@@ -3,7 +3,7 @@
 # contract) and the radio hooks in radio/ (omdrop-core's backend contract).
 # Sourced, never run. The caller defines log() and sets LIB, CONF, IF and RUN.
 
-BACKEND_VERSION=0.1.0
+BACKEND_VERSION=0.1.1
 # The omdrop-awdl release whose helper contract this follows.
 CONTRACT=0.9.1
 # The transient unit the hooks run the AWDL daemon in. Its ExecStopPost undoes
@@ -82,6 +82,24 @@ put_state(){
   local name=$1 tmp
   tmp=$(mktemp "$RUN/.$name.XXXXXX") || return 1
   printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$RUN/$name"
+}
+
+# cap_log <name>: keep a log of ours in $RUN to its last 256 KiB once it passes
+# 1 MiB. /run is RAM, and a window can stay open for days. Rewritten in place,
+# so a writer holding it open with O_APPEND (systemd, a child) carries on.
+cap_log(){
+  local f=$RUN/$1 tail
+  [[ -f $f && ! -L $f ]] || return 0
+  (( $(stat -c %s "$f" 2>/dev/null || echo 0) > 1048576 )) || return 0
+  tail=$(mktemp "$RUN/.$1.XXXXXX") || return 0
+  tail -c 262144 "$f" > "$tail" && cat "$tail" > "$f"
+  rm -f "$tail"
+}
+
+# The action-frame log is opt-in ($CONF/af-log = 1). Without it, drop any left
+# by a version that always wrote it: one afternoon near busy devices was 62 MB.
+af_log_tidy(){
+  [[ $(cat "$CONF/af-log" 2>/dev/null) == 1 ]] || rm -f -- "$RUN/af.log" "$RUN/af.log.1"
 }
 
 # ---- Session-scoped radio settings -----------------------------------------

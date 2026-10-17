@@ -6,7 +6,7 @@
 # redistributed; the pacman hook patches and rebuilds the installed
 # broadcom-wl-dkms in place.
 pkgname=omdrop-bcm4360
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='AirDrop radio backend for Omdrop on Broadcom BCM4360 Macs (SoftMAC AWDL over broadcom-wl)'
 arch=('x86_64')

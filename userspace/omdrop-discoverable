@@ -208,6 +208,8 @@ supervise(){
     fi
     rx_watch
     nudge_peers
+    # Our children's logs, bounded: /run is RAM.
+    local l; for l in awdld.log mdns.log ble.log; do cap_log "$l"; done
     if (( seq % 10 == 1 )); then mdns_reclaim; fi
     python3 "$LIB/awdl-airdrop-adv.py" --iface "$IF" --count "$ADV_COUNT" \
       --interval 0.03 --flags "$ADV_FLAGS" --seq $(( seq * 100 )) >/dev/null 2>&1 || true
@@ -410,6 +412,7 @@ cmd_start(){
 
   rx_mark 0
   rx_packets > "$RUN/rx_base"
+  af_log_tidy
 
   local until=0
   (( secs > 0 )) && until=$(( $(now) + secs ))

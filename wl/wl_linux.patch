@@ -325,7 +325,7 @@
 +	{
 +		char tmp_awdl[32];
 +		sprintf(tmp_awdl, "brcm_awdl%d", wl->pub->unit);
-+		proc_create_data(tmp_awdl, 0644, NULL, &wl_awdl_fops, wl);
++		proc_create_data(tmp_awdl, 0600, NULL, &wl_awdl_fops, wl);
 +	}
  	return 0;
  }

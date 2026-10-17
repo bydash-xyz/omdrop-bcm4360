@@ -10,15 +10,29 @@ here=$(cd "$(dirname "$0")" && pwd)
 src=/usr/src/broadcom-wl-6.30.223.271
 sys=$src/src/wl/sys
 blob=/usr/lib/broadcom-wl-dkms/wlc_hybrid.o_shipped
-stock=352a6e349f74c69b78e7  # sha256 prefix of the 6.30.223.271-49 blob this was tested with
+# Broadcom blobs this patch was tested with, by full sha256. The patch reads
+# and writes the blob's private structures at fixed offsets, so any other blob
+# could have the module write to the wrong kernel memory: refuse it.
+#   6.30.223.271 as shipped by Arch's broadcom-wl-dkms -49 and -50
+tested=(352a6e349f74c69b78e76f68c63752c99b8f6b22dc942af531b754211d7f4743)
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 [[ -f $sys/wl_linux.c && -f $blob ]] || { echo "broadcom-wl-dkms 6.30.223.271 is not installed" >&2; exit 1; }
-is_stock() { [[ -f $1 && $(sha256sum "$1" | cut -c1-20) == "$stock" ]]; }
+is_stock() {
+  local sum t
+  [[ -f $1 ]] || return 1
+  sum=$(sha256sum "$1" | cut -d' ' -f1)
+  for t in "${tested[@]}"; do [[ $sum == "$t" ]] && return 0; done
+  return 1
+}
 # Earlier builds of this backend patched the blob; put a stock copy back.
 if ! is_stock "$blob" && is_stock "$blob.awdl-orig"; then
   cp "$blob.awdl-orig" "$blob"; echo "restored the stock blob"
 fi
-is_stock "$blob" || echo "note: $blob is not the tested 6.30.223.271-49 blob; building anyway" >&2
+if ! is_stock "$blob"; then
+  echo "refusing: $blob (sha256 $(sha256sum "$blob" | cut -d' ' -f1)) is not a Broadcom blob this patch was tested with." >&2
+  echo "The stock wl driver stays as it is, so Wi-Fi keeps working; AirDrop needs a release of omdrop-bcm4360 tested with this blob." >&2
+  exit 1
+fi
 # A wl_linux.c without our include is pristine (first run, or a package
 # upgrade replaced it): keep it as the backup to patch from.
 grep -q awdl_blob_syms.h "$sys/wl_linux.c" || cp "$sys/wl_linux.c" "$sys/wl_linux.c.awdl-orig"

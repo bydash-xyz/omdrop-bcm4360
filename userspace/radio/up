@@ -51,6 +51,9 @@ if ! ip link show "$IF" >/dev/null 2>&1; then
 fi
 
 put_state bcm4360.heartbeat "" || die 3 "could not write the heartbeat file"
+# Each window's daemon log starts empty (tick caps it while the window runs).
+put_state awdld.log "" || die 3 "could not reset the daemon log"
+af_log_tidy
 env_args=(-E "OMDROP_CONF=$CONF")
 for v in PKEXEC_UID SUDO_UID; do
   [[ ${!v:-} =~ ^[0-9]{1,10}$ ]] && env_args+=(-E "$v=${!v}")

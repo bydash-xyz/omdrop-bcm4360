@@ -171,7 +171,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
 set -uo pipefail
 RUN={self.run_dir} IF=awdl0 LIB=/nonexistent ADV_FLAGS=0 ADV_COUNT=1 ADV_INTERVAL=30
 SPAWNED=()
-log(){{ :; }}; spawn(){{ :; }}; python3(){{ :; }}; ip(){{ :; }}; rx_watch(){{ :; }}
+log(){{ :; }}; spawn(){{ :; }}; python3(){{ :; }}; ip(){{ :; }}; rx_watch(){{ :; }}; cap_log(){{ :; }}
 nudge_peers(){{ :; }}; mdns_reclaim(){{ :; }}; kill_children(){{ :; }}; session_release(){{ :; }}
 wifi_pin(){{ :; }}; powersave_hold(){{ :; }}; ble_up(){{ :; }}; awdl0_ready(){{ :; }}
 is_duration(){{ :; }}; is_uint(){{ [[ $1 =~ ^[0-9]+$ ]]; }}; now(){{ date +%s; }}

@@ -167,3 +167,92 @@ class HeartbeatTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BlobCheckTests(unittest.TestCase):
+    """apply.sh patches only a blob it was tested with: the patch uses fixed
+    offsets into the blob's private structures."""
+
+    def apply_sh(self):
+        return (ROOT / "wl" / "apply.sh").read_text()
+
+    def test_tested_blobs_are_full_sha256s(self):
+        listed = re.search(r"^tested=\(([^)]*)\)", self.apply_sh(), re.M)
+        self.assertIsNotNone(listed)
+        sums = listed.group(1).split()
+        self.assertTrue(sums)
+        for s in sums:
+            self.assertRegex(s, r"^[0-9a-f]{64}$")
+
+    def test_an_untested_blob_is_refused_not_warned_about(self):
+        source = self.apply_sh()
+        self.assertNotIn("building anyway", source)
+        start = source.index("tested=(")
+        fragment = source[start:source.index("\n", start)] + "\n"
+        start = source.index("is_stock() {")
+        fragment += source[start:source.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as d:
+            blob = Path(d, "wlc_hybrid.o_shipped")
+            blob.write_bytes(b"not broadcom's blob")
+            result = subprocess.run(["bash", "-c", f"{fragment}\nis_stock {blob}"],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        refusal = source[source.index('if ! is_stock "$blob"; then'):]
+        self.assertIn("exit 1", refusal[:refusal.index("\nfi\n")])
+
+
+class BoundedLogTests(unittest.TestCase):
+    """/run is RAM, and a window can stay open for days."""
+
+    def test_cap_log_keeps_the_last_256_kib_past_1_mib(self):
+        with tempfile.TemporaryDirectory() as run:
+            log = Path(run, "awdld.log")
+            data = os.urandom(1536 * 1024)
+            log.write_bytes(data)
+            harness = (f'IF=awdl0 RUN={run} CONF=/nonexistent; log(){{ :; }}\n'
+                       f'. {USERSPACE / "bcm4360-radio.sh"}\ncap_log awdld.log')
+            subprocess.run(["bash", "-c", harness], check=True)
+            self.assertEqual(log.read_bytes(), data[-262144:])
+            self.assertEqual(sorted(p.name for p in Path(run).iterdir()), ["awdld.log"])
+
+    def test_cap_log_leaves_a_small_log_and_a_link_alone(self):
+        with tempfile.TemporaryDirectory() as run:
+            Path(run, "small.log").write_bytes(b"x" * 1000)
+            target = Path(run, "target")
+            target.write_bytes(b"y" * (2 << 20))
+            Path(run, "link.log").symlink_to(target)
+            harness = (f'IF=awdl0 RUN={run} CONF=/nonexistent; log(){{ :; }}\n'
+                       f'. {USERSPACE / "bcm4360-radio.sh"}\ncap_log small.log; cap_log link.log')
+            subprocess.run(["bash", "-c", harness], check=True)
+            self.assertEqual(Path(run, "small.log").stat().st_size, 1000)
+            self.assertEqual(target.stat().st_size, 2 << 20)
+
+    def test_up_resets_and_tick_caps_the_daemon_log(self):
+        self.assertIn('put_state awdld.log ""', (RADIO / "up").read_text())
+        self.assertIn("cap_log awdld.log", (RADIO / "tick").read_text())
+        self.assertIn("af_log_tidy", (RADIO / "up").read_text())
+        self.assertIn("af_log_tidy", (USERSPACE / "omdrop-discoverable").read_text())
+
+    def test_a_stale_action_frame_log_goes_unless_enabled(self):
+        for enabled, kept in (("0", False), ("1", True)):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as d:
+                run, conf = Path(d, "run"), Path(d, "conf")
+                run.mkdir(); conf.mkdir()
+                Path(conf, "af-log").write_text(enabled + "\n")
+                Path(run, "af.log").write_text("old\n")
+                harness = (f'IF=awdl0 RUN={run} CONF={conf}; log(){{ :; }}\n'
+                           f'. {USERSPACE / "bcm4360-radio.sh"}\naf_log_tidy')
+                subprocess.run(["bash", "-c", harness], check=True)
+                self.assertEqual(Path(run, "af.log").exists(), kept)
+
+    def test_the_action_frame_log_is_off_unless_asked_for(self):
+        source = (USERSPACE / "bcm4360-awdl-daemon.py").read_text()
+        self.assertIn('self.af_log = ident.knob("af-log", "0") == "1"', source)
+        self.assertIn("if self.af_log:", source)
+
+
+class ProcEntryTests(unittest.TestCase):
+    def test_brcm_awdl0_is_root_only(self):
+        # It shows the hardware address table, so peers' MAC addresses.
+        patch = (ROOT / "wl" / "wl_linux.patch").read_text()
+        self.assertIn("proc_create_data(tmp_awdl, 0600,", patch)
