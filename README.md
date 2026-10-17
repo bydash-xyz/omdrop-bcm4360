@@ -2,7 +2,9 @@
 
 AirDrop on Linux for Intel MacBooks with the Broadcom **BCM4360** Wi-Fi card
 (`14e4:43a0`, e.g. MacBookAir6,2), as a radio backend for the
-[Omdrop](https://github.com/brentkearney/omdrop-plugin) plugin.
+[Omdrop](https://github.com/netmojo-systems/omdrop-plugin) plugin. It provides
+the radio hooks omdrop-core runs, and the older `omdrop-discoverable` helper
+for plugins without core.
 
 The BCM4360's firmware has no AWDL, the Wi-Fi link AirDrop runs on, so this
 runs AWDL in userspace over Broadcom's `wl` driver. It needs a small patch to
@@ -12,17 +14,51 @@ pieces and what it took.
 
 Status: works in both directions with a MacBook Pro on macOS 27: Finder
 AirDrop Mac → Linux at ~2.4 MB/s, and sending Linux → Mac at ~1.2 MB/s. Only
-tested on a MacBookAir6,2.
+tested on a MacBookAir6,2, with omdrop-core 0.1.5 and with the plugin's own helper.
 
 ## Requirements
 
 - A BCM4360 on Arch Linux (or Omarchy) with `broadcom-wl-dkms`
   6.30.223.271 working for normal Wi-Fi.
-- **A Wi-Fi network with an access point on 5 GHz channel 149.** `wl` keeps the
-  radio on the access point's channel, and AWDL lives on channel 149. While
-  AirDrop is on, the backend pins NetworkManager to an access point of your
-  network on that channel and releases the pin when you turn AirDrop off.
-- The Omdrop plugin, 0.16.0 or newer (it supports other radio backends).
+- **A Wi-Fi network with an access point on 5 GHz channel 149** (see below).
+- The Omdrop plugin. With omdrop-core installed (plugin 0.18.0 or newer), core
+  runs this backend's hooks in `/usr/lib/omdrop/radio/`. Older plugins from
+  0.16.0 use `/usr/lib/omdrop/omdrop-discoverable`.
+
+### Why channel 149
+
+Macs and iPhones run AWDL on fixed channels: 6 at 2.4 GHz and one at 5 GHz,
+which is 149 in the US. That is Apple's choice, not your router's: a Mac whose
+own Wi-Fi is on 6 GHz still uses 149 for AirDrop. `wl` can only be on one
+channel at a time, and it follows your Wi-Fi connection, so AirDrop works only
+while that connection is on 149. An access point using 80 MHz across 149-161
+counts only if its primary channel is 149.
+
+- If your network has an access point on 149, nothing to do.
+- If you can set your router's 5 GHz channel, set it to 149.
+- Without one, AirDrop won't work while connected; `omdrop doctor` says so.
+- Some regions may use a different 5 GHz AWDL channel. Set it in
+  `/etc/omdrop/awdl-freq` (MHz); the messages name the configured channel.
+
+### What it changes while AirDrop is on
+
+For the session, and only in memory:
+
+- It pins your NetworkManager connection to an access point of the same
+  network on the AWDL channel (`nmcli connection modify --temporary ... bssid`),
+  reconnecting to it if needed. `--temporary` never reaches disk, so a reboot
+  or a NetworkManager restart clears it too.
+- It turns Wi-Fi power save off, and creates `/run/omdrop-wifi-powersave-off`
+  so power-tuning scripts can leave it alone.
+- It puts `wl` in monitor mode alongside your connection.
+
+Turning AirDrop off undoes all three without dropping Wi-Fi. So does the
+window expiring, and so does anything going wrong: under omdrop-core the AWDL
+daemon runs as the transient unit `omdrop-bcm4360-awdld.service`, whose
+`ExecStopPost` releases the pin however the daemon ends, a crash or `kill -9`
+included. If core's supervisor itself dies, the daemon stops within a minute
+of its last heartbeat and releases them the same way. Nobody is left stuck to
+one access point.
 
 It conflicts with `brcmfmac-awdl-dkms` (Apple Silicon Macs) and `omdrop-owl`
 (other Wi-Fi cards): each provides the same helper.
@@ -36,7 +72,8 @@ makepkg -si
 ```
 
 The package's pacman hook patches and rebuilds the installed `broadcom-wl-dkms`,
-and does so again whenever that package is upgraded. Load the patched module
+and does so again whenever that package is upgraded (an upgrade replaces the
+patched `wl_linux.c` with Broadcom's). Load the patched module
 (this drops Wi-Fi for ~15 s), or reboot:
 
 ```sh
@@ -44,7 +81,10 @@ sudo modprobe -r wl && sudo modprobe wl && sudo systemctl restart wpa_supplicant
 ```
 
 Then install the Omdrop plugin and turn AirDrop on from its panel, or with
-`omdrop on`. To check the backend: `/usr/lib/omdrop/omdrop-discoverable probe --json`.
+`omdrop on`. To check the backend: `/usr/lib/omdrop/radio/probe --json`
+(or `omdrop doctor`). If AirDrop stops working after an update, check that
+`/proc/brcm_awdl0` exists; if not, run `sudo /usr/lib/omdrop/wl/apply.sh` and
+reload `wl`.
 
 ## Uninstall
 
@@ -60,7 +100,7 @@ Optional files in `/etc/omdrop/`:
 | File | Default | Effect |
 |---|---|---|
 | `pin-wifi` | `1` | `0`: don't pin Wi-Fi to an access point on the AWDL channel |
-| `awdl-freq` | `5745` | AWDL channel frequency in MHz (149) |
+| `awdl-freq` | `5745` | AWDL 5 GHz channel frequency in MHz (5745 = channel 149) |
 | `infra-iface` | detected | the Wi-Fi interface `wl` drives |
 
 The daemon reads more knobs from the same directory for experiments (for
@@ -87,7 +127,7 @@ AWDL addresses rotate and are fine.
 ## Credits
 
 The AirDrop protocol side (sender, mDNS responder, BLE advert, identity) and the
-helper's lifecycle come from [omdrop-awdl](https://github.com/brentkearney/omdrop-awdl)
+helper's lifecycle come from [omdrop-awdl](https://github.com/netmojo-systems/omdrop-awdl)
 by Brent Kearney; see [NOTICE](NOTICE). The approach follows
 [OWL](https://github.com/seemoo-lab/owl) and
 [OpenDrop](https://github.com/seemoo-lab/opendrop) by the Secure Mobile
