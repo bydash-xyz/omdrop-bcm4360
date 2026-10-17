@@ -27,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -203,6 +204,8 @@ class AwdlSoftMacDaemon:
         self.run_dir = run_dir
         self.port = port
         self.adv_flags = adv_flags
+        self.heartbeat = None
+        self.heartbeat_timeout = 60.0
         os.makedirs(self.run_dir, exist_ok=True)
 
         self.self_mac = ident.mac_of(self.awdl_if)
@@ -514,19 +517,25 @@ class AwdlSoftMacDaemon:
         self.master_metric = best_metric
         self.distance = best_dist
 
+    def heartbeat_stale(self):
+        """True once the heartbeat file is older than its timeout. omdrop-core's
+        tick hook touches it every interval; if the supervisor dies without a
+        stop, the daemon ends itself, and its unit's ExecStopPost releases the
+        session's Wi-Fi settings."""
+        if not self.heartbeat:
+            return False
+        try:
+            age = time.time() - os.stat(self.heartbeat).st_mtime
+        except OSError:
+            return True
+        return age > self.heartbeat_timeout
+
     def write_peers_files(self):
         now = time.time()
         active = {
             k: v for k, v in self.peers.items() if now - v["last_seen"] <= 30.0
         }
-        tmp_json = os.path.join(self.run_dir, ".peers.json.tmp")
-        dst_json = os.path.join(self.run_dir, "peers.json")
-        try:
-            with open(tmp_json, "w") as f:
-                json.dump(active, f)
-            os.replace(tmp_json, dst_json)
-        except OSError:
-            pass
+        self.put_file("peers.json", json.dumps(active).encode())
 
         # Also write binary awdl_advertisers-compatible file so awdl-peers.py works directly!
         nodes = bytearray()
@@ -556,14 +565,26 @@ class AwdlSoftMacDaemon:
             node[40] = min(255, int(pr.get("dist_top", 0)))
             nodes.extend(node)
         hdr = struct.pack("<HH", 0, len(nodes))
-        tmp_bin = os.path.join(self.run_dir, ".advertisers.bin.tmp")
-        dst_bin = os.path.join(self.run_dir, "advertisers.bin")
+        self.put_file("advertisers.bin", hdr + bytes(nodes))
+
+    def put_file(self, name, data):
+        """Replace run_dir/name atomically, through a fresh mkstemp name: the
+        run directory is shared with omdrop-core, which asks backends never to
+        write by a fixed name (backend-contract.md)."""
         try:
-            with open(tmp_bin, "wb") as f:
-                f.write(hdr + bytes(nodes))
-            os.replace(tmp_bin, dst_bin)
+            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", dir=self.run_dir)
         except OSError:
-            pass
+            return
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, os.path.join(self.run_dir, name))
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def handle_rx_action(self, src_mac, rssi, body):
         if len(body) < 16 or body[:5] != b"\x7f\x00\x17\xf2\x08":
@@ -790,11 +811,6 @@ class AwdlSoftMacDaemon:
                     os.write(tun_fd, addr1 + addr2 + ethertype + payload)
                 except OSError:
                     pass
-            try:
-                with open(os.path.join(self.run_dir, "rx_proven"), "w") as f:
-                    f.write("1")
-            except OSError:
-                pass
 
     def run(self):
         def _stop_handler(signum, frame):
@@ -838,6 +854,9 @@ class AwdlSoftMacDaemon:
                     next_af = now + 0.112
 
                 if now >= next_chan_check:
+                    if self.heartbeat_stale():
+                        print(f"no heartbeat in {self.heartbeat_timeout:.0f} s; exiting", flush=True)
+                        break
                     self.active_chan = detect_active_channel(self.infra_if)
                     self.write_peers_files()
                     next_chan_check = now + 5.0
@@ -896,6 +915,9 @@ def main():
     ap.add_argument("--run-dir", default="/run/awdl-discoverable")
     ap.add_argument("--port", type=int, default=8771)
     ap.add_argument("--flags", type=int, default=137)
+    ap.add_argument("--heartbeat", default=None,
+                    help="exit once this file has not been touched for --heartbeat-timeout seconds")
+    ap.add_argument("--heartbeat-timeout", type=float, default=60.0)
     args = ap.parse_args()
 
     daemon = AwdlSoftMacDaemon(
@@ -905,6 +927,8 @@ def main():
         port=args.port,
         adv_flags=args.flags,
     )
+    daemon.heartbeat = args.heartbeat
+    daemon.heartbeat_timeout = args.heartbeat_timeout
     daemon.run()
 
 

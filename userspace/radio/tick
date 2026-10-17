@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Radio backend hook `tick <seq>` (omdrop-core's docs/backend-contract.md),
+# BCM4360: once per interval, prove the daemon is alive and tell it the window
+# still is (the heartbeat), re-make awdl0 if it lost its link-local, and nudge
+# known peers so their neighbour entries stay fresh.
+#
+# Exit 0: done.
+#      2: usage, or not root.
+#      4: the daemon is gone: core ends the window and calls down radio-lost.
+set -uo pipefail
+# pkexec and core may hand us any umask; what this creates in the run
+# directory must be writable by root alone.
+umask 022
+# The library and the Python helpers sit one directory up: /usr/lib/omdrop when
+# packaged. Resolved from our own realpath, never the working directory.
+LIB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || { echo "$0: cannot read $LIB/bcm4360-hook.sh" >&2; exit 2; }
+# Canonical decimal, 1 to 19 digits: the contract's 1 to 2^63-1.
+(( $# == 1 )) && [[ $1 =~ ^[1-9][0-9]{0,18}$ ]] || die 2 "usage: $0 <seq>"
+need_root tick
+need_run_dir
+daemon_active || die 4 "AirDrop's radio daemon stopped."
+put_state bcm4360.heartbeat "$1"
+awdl0_ready || "$LIB/awdl-up" >&2 || log "awdl0 has no link-local address"
+freq=$(infra_freq)
+# About once a minute while it lasts; the pin should keep this from happening.
+if [[ $freq != "$AWDL_FREQ" ]] && [[ ${1: -1} == 1 ]]; then
+  log "Wi-Fi is on ${freq:-no} MHz, not the AWDL channel's $AWDL_FREQ MHz; peers can't reach us"
+fi
+nudge_peers
+exit 0

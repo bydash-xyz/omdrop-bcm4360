@@ -21,10 +21,6 @@ LOG=$RUN/log
 SUPERVISOR_UID=0
 ADV_COUNT=12
 ADV_INTERVAL=5
-ADV_FLAGS=${AWDL_ADV_FLAGS:-137}
-BACKEND_VERSION=0.1.0
-# The omdrop-awdl release whose helper contract this follows.
-CONTRACT=0.9.1
 
 log(){
   local line
@@ -36,39 +32,13 @@ log(){
 die(){ local rc=$1; shift; log "$*"; exit "$rc"; }
 now(){ date +%s; }
 
+# The radio: interface detection, the Wi-Fi pin, power save, the probe.
+# shellcheck source=bcm4360-radio.sh
+. "$LIB/bcm4360-radio.sh" || { echo "$0: cannot read $LIB/bcm4360-radio.sh" >&2; exit 2; }
+
 need_root(){ [[ $EUID -eq 0 ]] || die 2 "needs root: pkexec $0 $*"; }
 is_uint(){ [[ $1 =~ ^(0|[1-9][0-9]{0,11})$ ]]; }
 is_duration(){ [[ $1 =~ ^(0|[1-9][0-9]{0,8})$ ]]; }
-
-awdl0_ready(){
-  ip link show "$IF" >/dev/null 2>&1 || return 1
-  ip -6 addr show dev "$IF" scope link 2>/dev/null | grep -q inet6 || return 1
-  return 0
-}
-
-driver_loaded(){ [[ -d /sys/module/wl ]]; }
-# The patched wl exposes this; the stock driver doesn't.
-wl_patched(){ [[ -e /proc/brcm_awdl0 ]]; }
-
-# The Wi-Fi interface wl drives, found by driver rather than by name.
-wl_iface(){
-  local dev drv
-  for dev in /sys/class/net/*; do
-    [[ ${dev##*/} == "$IF" || ${dev##*/} == radiotap0 ]] && continue
-    drv=$(readlink "$dev/device/driver" 2>/dev/null) || continue
-    [[ ${drv##*/} == wl ]] && { printf '%s\n' "${dev##*/}"; return 0; }
-  done
-  return 1
-}
-
-# BCM4360: PCI 14e4:43a0.
-bcm4360_present(){
-  local d
-  for d in /sys/bus/pci/devices/*; do
-    [[ $(cat "$d/vendor" 2>/dev/null) == 0x14e4 && $(cat "$d/device" 2>/dev/null) == 0x43a0 ]] && return 0
-  done
-  return 1
-}
 
 rx_packets(){ cat "/sys/class/net/$IF/statistics/rx_packets" 2>/dev/null || echo 0; }
 rx_mark(){ printf '%s' "$1" > "$RUN/rx_proven"; }
@@ -82,13 +52,6 @@ rx_watch(){
     log "receive confirmed: data frames arriving"
   fi
   return 0
-}
-
-nudge_peers(){
-  local ll
-  for ll in $(ip -6 neigh show dev "$IF" 2>/dev/null | awk '/PERMANENT/{print $1}'); do
-    ping -6 -c 1 -W 1 -I "$IF" "$ll" >/dev/null 2>&1 &
-  done
 }
 
 SPAWNED=()
@@ -142,80 +105,6 @@ ble_down_if_idle(){
     systemctl stop bluetooth.service 2>/dev/null || true
   fi
   rfkill block bluetooth 2>/dev/null || true
-}
-
-# ---- Session-scoped radio settings -----------------------------------------
-# wl is single-channel: AWDL only works while the infra link sits on the
-# AWDL 5 GHz channel (149 = 5745 MHz). `on` pins the NetworkManager connection
-# to an AP of the same SSID on that channel (in-memory only, --temporary) and
-# `off` releases it. Knobs: $CONF/awdl-freq (MHz, default 5745),
-# $CONF/pin-wifi = 0 to disable pinning.
-INFRA_IF=$(cat "$CONF/infra-iface" 2>/dev/null || wl_iface || echo wlan0)
-AWDL_FREQ=$(cat "$CONF/awdl-freq" 2>/dev/null || echo 5745)
-# Present while a session holds power save off, so a power-tuning script can
-# leave it alone instead of turning it back on mid-session.
-PS_FLAG=/run/omdrop-wifi-powersave-off
-
-infra_freq(){ iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p'; }
-infra_bssid(){ iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^Connected to \([0-9a-f:]*\).*/\1/p'; }
-
-wifi_pin(){
-  [[ $(cat "$CONF/pin-wifi" 2>/dev/null || echo 1) == 0 ]] && return 0
-  command -v nmcli >/dev/null 2>&1 || return 0
-  local conn ssid cur target
-  conn=$(nmcli -g GENERAL.CONNECTION device show "$INFRA_IF" 2>/dev/null)
-  [[ -n $conn ]] || { log "wifi pin: $INFRA_IF has no active connection"; return 0; }
-  ssid=$(nmcli -g 802-11-wireless.ssid connection show "$conn" 2>/dev/null)
-  cur=$(infra_bssid)
-  if [[ $(infra_freq) == "$AWDL_FREQ" && -n $cur ]]; then
-    target=$cur
-  else
-    # Best-signal AP of the same SSID on the AWDL channel. -t escapes the
-    # colons inside a BSSID as \: -- swap them out before splitting.
-    target=$(nmcli -t -f SSID,BSSID,FREQ,SIGNAL device wifi list ifname "$INFRA_IF" --rescan yes 2>/dev/null \
-      | sed 's/\\:/-/g' \
-      | awk -F: -v s="$ssid" -v f="$AWDL_FREQ MHz" '$1==s && $3==f {print $4, $2}' \
-      | sort -rn | head -1 | awk '{print $2}' | tr - :)
-  fi
-  if [[ -z $target ]]; then
-    log "wifi pin: no '$ssid' AP on $AWDL_FREQ MHz in range; AWDL needs one (staying on $(infra_freq) MHz)"
-    return 0
-  fi
-  nmcli connection modify --temporary "$conn" 802-11-wireless.bssid "$target" 2>/dev/null || return 0
-  printf '%s\n' "$conn" > "$RUN/wifi-pin"
-  if [[ $cur != "$target" ]]; then
-    log "wifi pin: moving $conn from ${cur:-none} ($(infra_freq) MHz) to $target ($AWDL_FREQ MHz)"
-    nmcli connection up "$conn" >/dev/null 2>&1 || log "wifi pin: reconnect to $target failed"
-  else
-    log "wifi pin: $conn held on $target ($AWDL_FREQ MHz)"
-  fi
-}
-
-wifi_release(){
-  local conn
-  conn=$(cat "$RUN/wifi-pin" 2>/dev/null) || return 0
-  rm -f "$RUN/wifi-pin"
-  [[ -n $conn ]] || return 0
-  # Clearing the in-memory BSSID lets wpa_supplicant roam again; the current
-  # association is left alone, so turning AirDrop off never drops Wi-Fi.
-  nmcli connection modify --temporary "$conn" 802-11-wireless.bssid "" 2>/dev/null \
-    && log "wifi pin: released $conn"
-}
-
-powersave_hold(){
-  local cur
-  cur=$(iw dev "$INFRA_IF" get power_save 2>/dev/null | awk '{print $NF}')
-  [[ -f $RUN/powersave.saved ]] || printf '%s\n' "${cur:-on}" > "$RUN/powersave.saved"
-  : > "$PS_FLAG"
-  iw dev "$INFRA_IF" set power_save off 2>/dev/null && log "wifi power save off for the session (was ${cur:-?})"
-}
-
-powersave_release(){
-  local saved
-  rm -f "$PS_FLAG"
-  saved=$(cat "$RUN/powersave.saved" 2>/dev/null) || return 0
-  rm -f "$RUN/powersave.saved"
-  [[ $saved == on ]] && iw dev "$INFRA_IF" set power_save on 2>/dev/null && log "wifi power save restored (on)"
 }
 
 # Everything the session changed outside its own processes, undone in reverse.
@@ -477,23 +366,7 @@ PY
 # Unprivileged and quick: the plugin gives it 5 s. See radio-backend.md.
 cmd_probe(){
   [[ ${1:-} == --json ]] || die 2 "usage: $0 probe --json"
-  local hardware=true missing=() freq
-  if ! bcm4360_present; then
-    hardware=false
-    missing+=('{"id":"hardware","say":"This computer has no Broadcom BCM4360 Wi-Fi card."}')
-  elif ! driver_loaded; then
-    missing+=('{"id":"wl","say":"The Broadcom wl driver (broadcom-wl-dkms) isn'"'"'t loaded."}')
-  elif ! wl_patched; then
-    missing+=('{"id":"wl-patch","say":"The wl driver lacks the AirDrop patch: run sudo /usr/lib/omdrop/wl/apply.sh, then reload wl."}')
-  else
-    freq=$(iw dev "$INFRA_IF" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p')
-    if [[ -z $freq ]]; then
-      missing+=('{"id":"radio","say":"Wi-Fi isn'"'"'t connected. This card runs AirDrop on its Wi-Fi channel, so it needs a network with an access point on channel 149."}')
-    fi
-  fi
-  local items; items=$(IFS=,; echo "${missing[*]}")
-  printf '{"backend":"bcm4360","version":"%s","contract":"%s","hardware":%s,"missing":[%s]}\n' \
-    "$BACKEND_VERSION" "$CONTRACT" "$hardware" "$items"
+  probe_json ""
   exit 0
 }
 

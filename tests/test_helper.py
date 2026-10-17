@@ -10,7 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "userspace" / "omdrop-discoverable"
-SHELL = [HELPER, ROOT / "userspace" / "awdl-up", *sorted((ROOT / "wl").glob("*.sh")),
+SHELL = [HELPER, ROOT / "userspace" / "awdl-up", ROOT / "userspace" / "bcm4360-release",
+         *sorted((ROOT / "userspace").glob("*.sh")), *sorted((ROOT / "userspace" / "radio").iterdir()), *sorted((ROOT / "wl").glob("*.sh")),
          ROOT / "tools" / "wl-swap.sh"]
 PYTHON = [*sorted((ROOT / "userspace").glob("*.py")), ROOT / "userspace" / "send-to-peer",
           *sorted((ROOT / "tools").glob("*.py")), *sorted((ROOT / "tests").glob("*.py"))]

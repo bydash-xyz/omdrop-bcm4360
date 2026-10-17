@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The AWDL daemon unit's ExecStopPost: undo what an AirDrop session changed
+# outside its own processes -- the Wi-Fi pin to the AWDL channel's AP, power
+# save, monitor mode. systemd runs it however the daemon ended: a stop, a
+# crash, a kill, or the daemon's own exit once omdrop-core's ticks stopped
+# coming. Idempotent: the down hook calls the same release afterwards.
+set -uo pipefail
+umask 022
+LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# shellcheck source=bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || exit 2
+need_root bcm4360-release
+session_release
+rm -f "$HEARTBEAT"
+exit 0

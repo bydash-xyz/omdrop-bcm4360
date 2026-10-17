@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Radio backend hook `diag <seconds>` (omdrop-core's docs/backend-contract.md),
+# BCM4360: interface counters for awdl0 and the monitor interface before and
+# after <seconds>, the Wi-Fi link, and the daemon's state. Read-only: no SET,
+# nothing toggled, safe inside a live window.
+#
+# Exit 0: printed.
+#      2: usage.
+set -uo pipefail
+# pkexec and core may hand us any umask; what this creates in the run
+# directory must be writable by root alone.
+umask 022
+# The library and the Python helpers sit one directory up: /usr/lib/omdrop when
+# packaged. Resolved from our own realpath, never the working directory.
+LIB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || { echo "$0: cannot read $LIB/bcm4360-hook.sh" >&2; exit 2; }
+(( $# == 1 )) && [[ $1 =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( $1 <= 600 )) || die 2 "usage: $0 <seconds>"
+counters(){ ip -s link show "$IF" 2>/dev/null; ip -s link show radiotap0 2>/dev/null; }
+echo "== $(date -u +%H:%M:%SZ) Wi-Fi $INFRA_IF: $(infra_freq) MHz (AWDL channel: $AWDL_FREQ MHz), $(infra_bssid)"
+echo "== daemon $DAEMON_UNIT: $(systemctl is-active "$DAEMON_UNIT" 2>/dev/null)"
+counters
+if (( $1 > 0 )); then
+  sleep "$1"
+  echo "== after $1 s"
+  counters
+fi
+exit 0

@@ -18,7 +18,7 @@ depends=('broadcom-wl-dkms' 'dkms' 'bash' 'python' 'iproute2' 'iw' 'polkit'
 optdepends=('networkmanager: keeps awdl0 unmanaged, and pins Wi-Fi to an AP on the AWDL channel for a session'
             'python-pillow: a thumbnail in the Ask, as sharingd sends one'
             'ethtool: reading the permanent Wi-Fi MAC')
-# Each provides /usr/lib/omdrop/omdrop-discoverable for the Omdrop plugin.
+# Each provides /usr/lib/omdrop/omdrop-discoverable and /usr/lib/omdrop/radio/.
 conflicts=('brcmfmac-awdl-dkms' 'omdrop-owl')
 install=omdrop-bcm4360.install
 source=()
@@ -28,8 +28,14 @@ package() {
   local lib="$pkgdir/usr/lib/omdrop"
   install -Dm755 -t "$lib" userspace/omdrop-discoverable userspace/awdl-up userspace/send-to-peer \
     userspace/bcm4360-awdl-daemon.py userspace/awdl-mdns-respond.py userspace/awdl-airdrop-adv.py \
-    userspace/ble-airdrop-adv.py userspace/airdrop-send.py
-  install -Dm644 -t "$lib" userspace/awdl_identity.py userspace/awdl_debug.py
+    userspace/ble-airdrop-adv.py userspace/airdrop-send.py userspace/bcm4360-release
+  install -Dm644 -t "$lib" userspace/awdl_identity.py userspace/awdl_debug.py \
+    userspace/bcm4360-radio.sh userspace/bcm4360-hook.sh
+  # The hooks omdrop-core runs as root (core/docs/backend-contract.md): a
+  # root-owned directory that nobody else can write, or core refuses them.
+  install -dm755 "$lib/radio"
+  install -Dm755 -t "$lib/radio" userspace/radio/probe userspace/radio/up userspace/radio/tick \
+    userspace/radio/down userspace/radio/peers userspace/radio/diag
   install -Dm755 -t "$lib/wl" wl/apply.sh wl/gen-syms-h.sh wl/build-stock-blob-test.sh
   install -Dm644 -t "$lib/wl" wl/wl_linux.patch wl/blob-syms.txt wl/README.md
   install -Dm644 packaging/awdl0.service "$pkgdir/usr/lib/systemd/system/awdl0.service"

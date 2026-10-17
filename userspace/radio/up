@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Radio backend hook `up` (omdrop-core's docs/backend-contract.md), BCM4360:
+# pin Wi-Fi to an AP on the AWDL channel (wl is single-channel), hold power
+# save off, make awdl0, and start the userspace AWDL daemon in a transient
+# systemd unit, then wait for awdl0's link-local address.
+#
+# The unit, not this hook, owns the daemon: it outlives the hook's process
+# group as the contract asks, and its ExecStopPost (bcm4360-release) undoes the
+# pin and power save however the daemon ends.
+#
+# Exit 0: awdl0 is up with a link-local; stdout holds the announcer settings.
+#      2: usage, or not root.
+#      3: retryable: Wi-Fi still moving to the channel, or the daemon is slow.
+#      4: no radio: no driver, no patch, or no AP on the AWDL channel.
+set -uo pipefail
+# pkexec and core may hand us any umask; what this creates in the run
+# directory must be writable by root alone.
+umask 022
+# The library and the Python helpers sit one directory up: /usr/lib/omdrop when
+# packaged. Resolved from our own realpath, never the working directory.
+LIB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || { echo "$0: cannot read $LIB/bcm4360-hook.sh" >&2; exit 2; }
+(( $# == 0 )) || die 2 "usage: $0"
+need_root up
+need_run_dir
+# Core's stop cancels a start still in up; down runs after, and the next up
+# starts from daemon_stop, so a half-done step needs no undoing here.
+trap 'exit 3' TERM
+
+driver_loaded || die 4 "The Broadcom Wi-Fi driver (wl) isn't loaded."
+wl_patched || die 4 "The Wi-Fi driver is missing the AirDrop patch. Run sudo /usr/lib/omdrop/wl/apply.sh, then restart."
+[[ -n $(infra_freq) ]] || die 4 "$CHANNEL_SAY"
+
+# A daemon left from a session whose down never ran (its release runs too).
+daemon_stop
+
+wifi_pin || die 4 "$CHANNEL_SAY"
+if [[ $(infra_freq) != "$AWDL_FREQ" ]]; then
+  pin_enabled || die 4 "$CHANNEL_SAY"
+  for _ in $(seq 1 30); do
+    [[ $(infra_freq) == "$AWDL_FREQ" ]] && break
+    sleep 1
+  done
+  [[ $(infra_freq) == "$AWDL_FREQ" ]] || die 3 "Wi-Fi didn't move to channel $AWDL_CHANNEL in time. Try again."
+fi
+powersave_hold
+
+if ! ip link show "$IF" >/dev/null 2>&1; then
+  "$LIB/awdl-up" >&2 || die 4 "AirDrop's radio interface (awdl0) could not be created."
+fi
+
+put_state bcm4360.heartbeat "" || die 3 "could not write the heartbeat file"
+env_args=(-E "OMDROP_CONF=$CONF")
+for v in PKEXEC_UID SUDO_UID; do
+  [[ ${!v:-} =~ ^[0-9]{1,10}$ ]] && env_args+=(-E "$v=${!v}")
+done
+systemd-run --quiet --collect --unit="$DAEMON_UNIT" \
+  --description="AirDrop AWDL daemon (BCM4360)" \
+  -p ExecStopPost="$LIB/bcm4360-release" \
+  -p StandardOutput=append:"$RUN/awdld.log" -p StandardError=append:"$RUN/awdld.log" \
+  "${env_args[@]}" \
+  /usr/bin/python3 "$LIB/bcm4360-awdl-daemon.py" --iface "$IF" --mon-iface radiotap0 \
+    --run-dir "$RUN" --port "$RECEIVER_PORT" --flags "$ADV_FLAGS" \
+    --heartbeat "$HEARTBEAT" --heartbeat-timeout 60 >&2 \
+  || die 3 "AirDrop's radio daemon didn't start."
+log "started $DAEMON_UNIT"
+
+for _ in $(seq 1 40); do
+  daemon_active || die 3 "AirDrop's radio daemon stopped while starting. Try again."
+  awdl0_ready && break
+  sleep 0.5
+done
+awdl0_ready || die 3 "AirDrop's radio interface didn't come up in time. Try again."
+
+# The burst this backend has always used: shorter than core's default, and
+# SNAP-encapsulated (the daemon expects Apple's framing from awdl0).
+printf '{"announce":{"count":12,"interval_us":30000,"period_s":5,"plain":false}}\n'
+exit 0

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Radio backend hook `down <why>` (omdrop-core's docs/backend-contract.md),
+# BCM4360: stop the AWDL daemon and undo the session's Wi-Fi pin and power
+# save. Idempotent and safe with no window open; never reloads the driver, and
+# never drops the Wi-Fi association.
+#
+# Exit 0: done.
+#      2: usage, or not root.
+set -uo pipefail
+# pkexec and core may hand us any umask; what this creates in the run
+# directory must be writable by root alone.
+umask 022
+# The library and the Python helpers sit one directory up: /usr/lib/omdrop when
+# packaged. Resolved from our own realpath, never the working directory.
+LIB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || { echo "$0: cannot read $LIB/bcm4360-hook.sh" >&2; exit 2; }
+(( $# == 1 )) && [[ $1 =~ ^(stopped|expired|start-failed|radio-lost)$ ]] \
+  || die 2 "usage: $0 stopped|expired|start-failed|radio-lost"
+need_root down
+daemon_stop
+session_release
+rm -f "$HEARTBEAT"
+exit 0

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Radio backend hook `probe --json` (omdrop-core's docs/backend-contract.md),
+# BCM4360: what this backend is and what stands in its way, for `omdrop
+# doctor` and for core's `start`. Runs without root and changes nothing.
+#
+# hardware: a BCM4360 (PCI 14e4:43a0). missing, most fundamental first:
+#   wl        the Broadcom wl driver isn't loaded
+#   wl-patch  wl lacks the AWDL patch (no /proc/brcm_awdl0)
+#   radio     Wi-Fi isn't, and can't be pinned, on the AWDL channel
+#
+# Exit 0: the JSON object on stdout.
+#      2: usage.
+set -uo pipefail
+# pkexec and core may hand us any umask; what this creates in the run
+# directory must be writable by root alone.
+umask 022
+# The library and the Python helpers sit one directory up: /usr/lib/omdrop when
+# packaged. Resolved from our own realpath, never the working directory.
+LIB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../bcm4360-hook.sh
+. "$LIB/bcm4360-hook.sh" || { echo "$0: cannot read $LIB/bcm4360-hook.sh" >&2; exit 2; }
+[[ $# == 1 && $1 == --json ]] || die 2 "usage: $0 --json"
+probe_json 1
