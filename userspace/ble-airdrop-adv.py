@@ -239,9 +239,10 @@ def main():
     addr_type = str(props.Get('org.bluez.Adapter1', 'AddressType'))
     manager = dbus.Interface(adapter, ADM_IFACE)
 
-    adv = Advertisement(bus, value, a.interval_ms, not a.broadcast)
+    connectable = not a.broadcast
+    adv = Advertisement(bus, value, a.interval_ms, connectable)
     loop = GLib.MainLoop()
-    state = {'registered': False}
+    state = {'registered': False, 'connectable': connectable, 'retried': False}
 
     def stop(*_):
         if state['registered']:
@@ -256,11 +257,22 @@ def main():
     def registered():
         state['registered'] = True
         stamp(f'START arm={a.arm} tag={a.tag} type={a.type} interval_ms={a.interval_ms} '
-              f'{"connectable" if not a.broadcast else "non-connectable"} '
+              f'{"connectable" if state["connectable"] else "non-connectable"} '
               f'adapter_addr={addr} ({addr_type}) mfr=4c00 value={redact(value)}')
         GLib.timeout_add_seconds(a.seconds, lambda: (stop(), False)[1])
 
     def failed(e):
+        if state['connectable'] and not state['retried']:
+            # Bluetooth 4.0 controllers reject connectable (peripheral) LE
+            # advertising while a BLE central connection (e.g. mouse) is active,
+            # returning Invalid Parameters (0x0d). Non-connectable broadcast
+            # advertising still works alongside central connections.
+            state['retried'] = True
+            state['connectable'] = False
+            adv.props['Type'] = 'broadcast'
+            stamp(f'connectable register failed ({e}); retrying as broadcast')
+            manager.RegisterAdvertisement(adv.PATH, {}, reply_handler=registered, error_handler=failed)
+            return
         stamp(f'REGISTER FAILED {e}')
         loop.quit()
 

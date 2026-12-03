@@ -76,7 +76,7 @@ def radiotap_rate_hdr(rate_500k):
         return RADIOTAP_TX_HDR
     return struct.pack("<BBHIB", 0, 0, 9, 1 << 2, rate_500k)
 
-CHFLAGS = {6: 0x2B, 44: 0x1D, 149: 0x1D, 151: 0x1D, 0: 0x00}
+CHFLAGS = {6: 0x2B, 44: 0x1D, 46: 0x1D, 149: 0x1D, 151: 0x1D, 0: 0x00}
 SERVICE_E6 = bytes.fromhex("0000008800b02008000120020441")
 # HT20, no LDPC, MCS 0-7: the profile verified end to end with a macOS 27 Mac.
 # (Apple's own TLV is 00006f001fffff0000: LDPC, HT40, SGI40, MCS 0-15.)
@@ -140,6 +140,14 @@ def freq_to_chan(freq_mhz):
     if 5180 <= freq_mhz <= 5825:
         return (freq_mhz - 5000) // 5
     return 149
+
+
+def chan_to_freq(ch):
+    if ch == 14:
+        return 2484
+    if 1 <= ch <= 13:
+        return 2407 + 5 * ch
+    return 5000 + 5 * ch
 
 
 def detect_active_channel(infra_if="wlan0"):
@@ -239,6 +247,8 @@ class AwdlSoftMacDaemon:
         # only while that peer's channel sequence puts it on our channel.
         self.tx_queue = {}
         self.peer_slots = {}
+        self.peer_clocks = {}
+        self.peer_last_rx = {}
         self.last_reactive_tx = 0.0
         self.dot11_seq = 1
         self.awdl_data_seq = 1
@@ -278,12 +288,16 @@ class AwdlSoftMacDaemon:
     def now_us(self):
         return int(time.monotonic() * 1_000_000)
 
-    def current_aw_and_rem_tu(self, now_us):
-        elapsed_us = max(0, now_us - self.t0_us)
+    def current_aw_and_rem_tu(self, now_us, t0_us=None, sync_aw_base=None):
+        if t0_us is None:
+            t0_us = self.t0_us
+        if sync_aw_base is None:
+            sync_aw_base = self.sync_aw_base
+        elapsed_us = max(0, now_us - t0_us)
         elapsed_tu = elapsed_us >> 10  # 1 TU = 1024 us
         eaw_tu = self.aw_period_tu * self.presence_mode  # 64 TU
         aw_seq = (
-            self.sync_aw_base
+            sync_aw_base
             + (elapsed_tu % eaw_tu) // self.aw_period_tu
             + self.presence_mode * (elapsed_tu // eaw_tu)
         ) & 0xFFFF
@@ -291,13 +305,18 @@ class AwdlSoftMacDaemon:
         return aw_seq, rem_in_eaw
 
     def ensure_own_amt(self, path="/proc/brcm_awdl0"):
-        """d11 only ACKs (and answers RTS with CTS) for addresses in its AMT.
-        Monitor mode has been seen to clear our own slot 63; without it every
-        unicast frame to us goes unanswered. Needs the patched wl (/proc hook)."""
+        """d11 only ACKs (and answers RTS with CTS) for addresses in its match
+        table. Monitor mode can clear our own address; without it every unicast
+        frame to us goes unanswered. On corerev >= 40 this writes AMT slot 63;
+        on corerev 23 (no AMT) it triggers `restore-own`. Needs patched wl."""
         mac = ":".join(f"{b:02x}" for b in self.self_mac)
         try:
             with open(path) as f:
                 state = f.read()
+            if state.strip() == "addrmatch: legacy-23":
+                with open(path, "w") as f:
+                    f.write("restore-own\n")
+                return
             if f"amt[63]: {mac} attr=0x8008" not in state:
                 with open(path, "w") as f:
                     f.write(f"amt 63 {mac} 8008\n")
@@ -311,11 +330,30 @@ class AwdlSoftMacDaemon:
         return {i for i in range(16) if len(seq16) >= 2 * i + 2 and lo <= seq16[2 * i + 1] <= hi}
 
     def peer_on_channel(self, dst, now_us):
+        """True while `dst` is expected to be listening on our active channel.
+        Uses a 25 ms fast path after any recent RX from the peer, otherwise
+        checks the peer's own AW clock with guard margins on slot transitions."""
         slots = self.peer_slots.get(dst)
         if not slots:
             return True  # unknown schedule: send right away
-        aw, _ = self.current_aw_and_rem_tu(now_us)
-        return ((aw >> 2) & 15) in slots
+        if (time.monotonic() - self.peer_last_rx.get(dst, 0.0)) < 0.025:
+            return True
+        clk = self.peer_clocks.get(dst)
+        if clk is not None:
+            aw, rem_tu = self.current_aw_and_rem_tu(now_us, clk[0], clk[1])
+        else:
+            aw, rem_tu = self.current_aw_and_rem_tu(now_us)
+        slot = (aw >> 2) & 15
+        if slot not in slots:
+            return False
+        prev_on = ((slot - 1) & 15) in slots
+        next_on = ((slot + 1) & 15) in slots
+        eaw_tu = self.aw_period_tu * self.presence_mode
+        if not prev_on and rem_tu > eaw_tu - 12:
+            return False
+        if not next_on and rem_tu < 10:
+            return False
+        return True
 
     def flush_tx_queue(self, raw_sock, force=False):
         now = time.monotonic()
@@ -329,22 +367,29 @@ class AwdlSoftMacDaemon:
                 for _, fr in q:
                     try:
                         raw_sock.send(fr)
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        print(f"tx err (len={len(fr)}): {e}", flush=True)
                 del self.tx_queue[dst]
 
     def build_chanseq_legacy(self):
         ch = self.active_chan
-        leg_c = 151 if ch == 149 else ch
-        flag = CHFLAGS.get(leg_c, 0x2B if leg_c <= 14 else 0x1D)
+        forced = ident.knob("chanseq-legacy", "")
+        if forced and len(forced) == 4:
+            pair = bytes.fromhex(forced)
+        else:
+            leg_c = 151 if ch == 149 else (46 if ch == 44 else ch)
+            flag = CHFLAGS.get(leg_c, 0x2B if leg_c <= 14 else 0x1D)
+            pair = bytes([flag, leg_c])
         hdr = bytes([15, 1, 0, 3]) + struct.pack("<H", 0xFFFF)
-        return hdr + (bytes([flag, leg_c]) * 16)
+        return hdr + (pair * 16)
 
     def build_chanseq_opclass(self):
         ch = self.active_chan
-        opclass = 0x51 if ch <= 14 else 0x80
+        forced = ident.knob("opclass", "")
+        opclass = int(forced, 16) if forced else (0x51 if ch <= 14 else 0x80)
         hdr = bytes([15, 3, 0, 3]) + struct.pack("<H", 0xFFFF)
         return hdr + (bytes([ch, opclass]) * 16)
+
     def build_sync_params(self, now_us):
         aw_seq, rem_tu = self.current_aw_and_rem_tu(now_us)
         ch = self.active_chan
@@ -653,23 +698,31 @@ class AwdlSoftMacDaemon:
         self.peers[src_str] = pr
         self.pin_neighbor(src_mac)
         self.update_election()
-        if self.sync_mac == src_mac and "tx_down_tu" in pr:
+        if "tx_down_tu" in pr:
             eaw_tu = self.aw_period_tu * self.presence_mode
             rem_tu = min(eaw_tu, max(0, pr["tx_down_tu"]))
-            self.t0_us = self.now_us() - ((eaw_tu - rem_tu) << 10)
-            self.sync_aw_base = pr["aw_counter"] & 0xFFFC
+            peer_t0 = self.now_us() - ((eaw_tu - rem_tu) << 10)
+            peer_aw = pr["aw_counter"] & 0xFFFC
+            self.peer_clocks[src_mac] = (peer_t0, peer_aw)
+            if self.sync_mac == src_mac:
+                self.t0_us = peer_t0
+                self.sync_aw_base = peer_aw
         self.write_peers_files()
 
         # Peer is guaranteed to be dwelling on our channel right now:
-        # immediately emit our MIF + replay recent outgoing awdl0 frames!
+        # immediately flush any queued unicast frames and emit our MIF.
         now_m = time.monotonic()
-        if hasattr(self, "raw_sock") and self.raw_sock is not None and (now_m - self.last_reactive_tx) >= 0.045:
-            self.last_reactive_tx = now_m
-            try:
-                self.raw_sock.send(self.build_action_frame(subtype=3))
-                self.tx_action_cnt += 1
-            except OSError:
-                pass
+        self.peer_last_rx[src_mac] = now_m
+        if hasattr(self, "raw_sock") and self.raw_sock is not None:
+            if src_mac in self.tx_queue:
+                self.flush_tx_queue(self.raw_sock)
+            if (now_m - self.last_reactive_tx) >= 0.045:
+                self.last_reactive_tx = now_m
+                try:
+                    self.raw_sock.send(self.build_action_frame(subtype=3))
+                    self.tx_action_cnt += 1
+                except OSError:
+                    pass
 
         # Every action frame, for airdrop-send.py --af-log and diagnostics.
         # Off unless $OMDROP_CONF/af-log is 1: busy Apple devices send several
@@ -683,8 +736,9 @@ class AwdlSoftMacDaemon:
             except OSError:
                 pass
             try:
+                freq = chan_to_freq(self.active_chan)
                 with open(af_log, "a") as f:
-                    f.write(f"{time.time():.6f} 5745 {src_str} {body.hex()}\n")
+                    f.write(f"{time.time():.6f} {freq} {src_str} {body.hex()}\n")
             except OSError:
                 pass
 
@@ -762,6 +816,11 @@ class AwdlSoftMacDaemon:
 
         if addr2 == self.self_mac:
             return
+
+        if addr3 == AWDL_BSSID:
+            self.peer_last_rx[addr2] = time.monotonic()
+            if addr2 in self.tx_queue and hasattr(self, "raw_sock") and self.raw_sock is not None:
+                self.flush_tx_queue(self.raw_sock)
 
         ftype_stype = fc & 0x00FF
         if ftype_stype == 0x00D0:  # Action frame
