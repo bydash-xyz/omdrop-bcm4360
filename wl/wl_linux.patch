@@ -182,7 +182,16 @@
  }
  
  static void
-@@ -3432,6 +3539,135 @@
+@@ -3046,6 +3153,8 @@
+ 		dev->type = ARPHRD_IEEE80211_PRISM;
+ 	else
+ 		dev->type = ARPHRD_IEEE80211_RADIOTAP;
++	dev->mtu = 2304;
++	dev->max_mtu = 2304;
+ 
+ 	eth_hw_addr_set(dev, wl->dev->dev_addr);
+ 
+@@ -3432,6 +3541,135 @@
  };
  #endif
  #endif
@@ -318,7 +327,7 @@
  
  static int
  wl_reg_proc_entry(wl_info_t *wl)
-@@ -3453,6 +3689,11 @@
+@@ -3453,6 +3691,11 @@
  	wl->proc_entry->write_proc = wl_proc_write;
  	wl->proc_entry->data = wl;
  #endif
