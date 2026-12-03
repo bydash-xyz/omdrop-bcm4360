@@ -9,7 +9,10 @@ by Brent Kearney and contributors, licensed GPL-2.0-only:
 
   userspace/send-to-peer           unchanged
   userspace/awdl-airdrop-adv.py    unchanged
-  userspace/ble-airdrop-adv.py     unchanged
+  userspace/ble-airdrop-adv.py     changed: falls back to non-connectable
+                                   broadcast advertising if peripheral
+                                   registration fails (Bluetooth 4.0 with an
+                                   active BLE central connection)
   userspace/awdl_debug.py          unchanged
   userspace/airdrop-send.py        changed: Pillow is imported only for the
                                    optional Ask thumbnail, so a missing
