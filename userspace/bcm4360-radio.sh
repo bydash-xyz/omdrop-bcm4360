@@ -28,11 +28,15 @@ wl_iface(){
   return 1
 }
 
-# BCM4360: PCI 14e4:43a0.
+# BCM4360: PCI 14e4:43a0. BCM43224 (14e4:4353) is opt-in via $CONF/experimental-bcm43224.
 bcm4360_present(){
   local d
   for d in /sys/bus/pci/devices/*; do
-    [[ $(cat "$d/vendor" 2>/dev/null) == 0x14e4 && $(cat "$d/device" 2>/dev/null) == 0x43a0 ]] && return 0
+    [[ $(cat "$d/vendor" 2>/dev/null) == 0x14e4 ]] || continue
+    case "$(cat "$d/device" 2>/dev/null)" in
+      0x43a0) return 0 ;;
+      0x4353) [[ -f "$CONF/experimental-bcm43224" ]] && return 0 ;;
+    esac
   done
   return 1
 }

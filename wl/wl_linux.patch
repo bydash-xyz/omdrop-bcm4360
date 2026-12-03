@@ -191,10 +191,11 @@
  
  	eth_hw_addr_set(dev, wl->dev->dev_addr);
  
-@@ -3432,6 +3541,135 @@
+@@ -3432,6 +3541,160 @@
  };
  #endif
  #endif
++extern int wlc_set_mac(void *bsscfg);
 +extern void wlc_read_amt(void *wlc, int idx, uint8 *ea, uint16 *attr);
 +extern void wlc_write_amt(void *wlc, int idx, const uint8 *ea, uint16 attr);
 +extern uint16 wlc_read_amtinfo_by_idx(void *wlc, int idx);
@@ -222,6 +223,14 @@
 +
 +	if (*offp > 0 || !wl || !wl->wlc || !wl->pub || !wl->pub->up)
 +		return 0;
++
++	/* Core 23 uses receive-match registers. Its firmware has no AMT. */
++	if (wl->pub->corerev == 23) {
++		static const char legacy[] = "addrmatch: legacy-23\n";
++		return simple_read_from_buffer(buffer, length, offp, legacy, sizeof(legacy) - 1);
++	}
++	if (wl->pub->corerev < 40)
++		return -EOPNOTSUPP;
 +
 +	kbuf = kzalloc(4096, GFP_KERNEL);
 +	if (!kbuf)
@@ -288,6 +297,22 @@
 +
 +	WL_LOCK(wl);
 +	wlc = wl->wlc;
++	if (wl->pub->corerev < 40) {
++		int err = -EOPNOTSUPP;
++		if (wl->pub->corerev == 23 && length == n &&
++		    sysfs_streq(cmd, "restore-own") && wl->monitor_dev) {
++			/* Primary BSS configuration in the pinned 6.30.223.271 blob.
++			 * Use its normal address setup, including the legacy ACK path. */
++			void *cfg = *(void **)((char *)wlc + 0x2f8);
++			err = cfg && wl->pub->up ? wlc_set_mac(cfg) : -ENETDOWN;
++		} else if (wl->pub->corerev == 23 &&
++		           sscanf(cmd, "mctrl %x %x", &v1, &v2) == 2) {
++			wlc_mctrl(wlc, v1, v2);
++			err = 0;
++		}
++		WL_UNLOCK(wl);
++		return err ? err : (ssize_t)length;
++	}
 +	if (sscanf(cmd, "amt %u %x:%x:%x:%x:%x:%x %x",
 +	           &idx, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &v1) == 8 && idx < 64) {
 +		uint8 ea[6] = { (uint8)b[0], (uint8)b[1], (uint8)b[2], (uint8)b[3], (uint8)b[4], (uint8)b[5] };
@@ -327,7 +352,7 @@
  
  static int
  wl_reg_proc_entry(wl_info_t *wl)
-@@ -3453,6 +3691,11 @@
+@@ -3453,6 +3716,11 @@
  	wl->proc_entry->write_proc = wl_proc_write;
  	wl->proc_entry->data = wl;
  #endif

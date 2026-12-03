@@ -9,6 +9,7 @@ wlc_scb_ampdu_enable
 wlc_scblookup
 wlc_scb_setstatebit
 wlc_send80211_specified
+wlc_set_mac
 wlc_write_amt
 wlc_write_amtinfo_by_idx
 wlc_write_shm

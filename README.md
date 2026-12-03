@@ -113,6 +113,7 @@ Optional files in `/etc/omdrop/`:
 | `awdl-freq` | `5745` | AWDL 5 GHz channel frequency in MHz (5745 = channel 149) |
 | `infra-iface` | detected | the Wi-Fi interface `wl` drives |
 | `af-log` | `0` | `1`: log every AWDL action frame to `/run/awdl-discoverable/af.log` (rolls over at 1 MiB), for `airdrop-send.py --af-log` and debugging |
+| `experimental-bcm43224` | absent | create this file to opt in to experimental BCM43224 (`14e4:4353`, d11 corerev 23; tested on a MacBookAir5,2) support |
 
 The daemon reads more knobs from the same directory for experiments (for
 example `tx-rate`, `tx-schedule`, `addba-status`, `rssi-sync-threshold`); grep

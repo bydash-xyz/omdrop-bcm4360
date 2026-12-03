@@ -305,13 +305,18 @@ class AwdlSoftMacDaemon:
         return aw_seq, rem_in_eaw
 
     def ensure_own_amt(self, path="/proc/brcm_awdl0"):
-        """d11 only ACKs (and answers RTS with CTS) for addresses in its AMT.
-        Monitor mode has been seen to clear our own slot 63; without it every
-        unicast frame to us goes unanswered. Needs the patched wl (/proc hook)."""
+        """d11 only ACKs (and answers RTS with CTS) for addresses in its match
+        table. Monitor mode can clear our own address; without it every unicast
+        frame to us goes unanswered. On corerev >= 40 this writes AMT slot 63;
+        on corerev 23 (no AMT) it triggers `restore-own`. Needs patched wl."""
         mac = ":".join(f"{b:02x}" for b in self.self_mac)
         try:
             with open(path) as f:
                 state = f.read()
+            if state.strip() == "addrmatch: legacy-23":
+                with open(path, "w") as f:
+                    f.write("restore-own\n")
+                return
             if f"amt[63]: {mac} attr=0x8008" not in state:
                 with open(path, "w") as f:
                     f.write(f"amt 63 {mac} 8008\n")
